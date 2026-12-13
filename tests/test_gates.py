@@ -170,3 +170,45 @@ class TestRouteFileIntegration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGatePerturbations(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ledger = Ledger(Path(self._tmp.name))
+
+    def tearDown(self):
+        self.ledger.close()
+        self._tmp.cleanup()
+
+    def test_misleading_directory_name_does_not_force_match(self):
+        res = route_file(
+            "sha_muse_1",
+            "/path/to/sample/muse_sim_v2.md",
+            "Wren: scan, index, propose. NOT move, NOT delete.",
+            self.ledger,
+            {"molt-engines": MOLT_MANIFEST},
+        )
+        self.assertEqual(res.gate_result, "quarantined")
+        self.assertEqual(res.assigned_bin, QUARANTINE_UNSLOTTED)
+
+    def test_perturbation_flips_match_when_manifest_symbol_is_present(self):
+        base_code = "def helper():\n    return 1\n"
+        perturbed_code = "import sqlite3\n\nclass Judge:\n    def score(self):\n        return 1\n"
+        r1 = route_file("sha_p1", "misc_name.py", base_code, self.ledger, {"molt-engines": MOLT_MANIFEST})
+        r2 = route_file("sha_p2", "misc_name.py", perturbed_code, self.ledger, {"molt-engines": MOLT_MANIFEST})
+        self.assertEqual(r1.assigned_bin, QUARANTINE_UNSLOTTED)
+        self.assertEqual(r2.gate_result, "matched")
+        self.assertEqual(r2.assigned_bin, "bins/molt-engines/core")
+
+    def test_perturbation_broken_syntax_overrides_matching_filename(self):
+        broken_test = "def test_broken(:\n    pass\n"
+        res = route_file(
+            "sha_brk_test",
+            "test_engine.py",
+            broken_test,
+            self.ledger,
+            {"molt-engines": MOLT_MANIFEST},
+        )
+        self.assertEqual(res.gate_result, "quarantined")
+        self.assertEqual(res.assigned_bin, QUARANTINE_SYNTAX_BROKEN)
