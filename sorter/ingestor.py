@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import json
 import subprocess
 from dataclasses import dataclass
@@ -119,3 +120,23 @@ def execute_batch(
         runner(["rclone", "copyto", f"{remote}/{item.remote_path}", str(dest)])
         results.append((item.remote_path, True))
     return results
+
+
+_REPO_URL_RE = re.compile(
+    r"(?:git\s+clone\s+\S+|https?://(?:www\.)?(?:github|gitlab|bitbucket|codeberg)\.com/[^\s]+)",
+    re.IGNORECASE,
+)
+_TRAILING_JUNK = ">}`\"\x27\x29\x5d.,;"
+
+
+def extract_repo_origins(text: str, fallback_name: str | None = None) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _REPO_URL_RE.findall(text):
+        cleaned = re.sub(r"</[a-zA-Z0-9_-]*>?$", "", match).rstrip(_TRAILING_JUNK + "<")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            found.append(cleaned)
+    if not found and fallback_name:
+        found.append(f"dir:{fallback_name.strip()}")
+    return found

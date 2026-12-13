@@ -80,3 +80,25 @@ class TestIngestor(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestIngestorOrigins(unittest.TestCase):
+    def test_extract_repo_origins_cleans_trailing_markup(self) -> None:
+        from sorter.ingestor import extract_repo_origins
+
+        sample = (
+            "git clone https://github.com/seehiong/banana-levelup.git\n"
+            "https://github.com/p-e-w/heretic}}\n"
+            "https://github.com/kodustech/kodus-ai.git</code>\n"
+        )
+        origins = extract_repo_origins(sample)
+        self.assertEqual(
+            origins,
+            [
+                "git clone https://github.com/seehiong/banana-levelup.git",
+                "https://github.com/p-e-w/heretic",
+                "https://github.com/kodustech/kodus-ai.git",
+            ],
+        )
+        self.assertEqual(extract_repo_origins("no links here", fallback_name="sample-project"), ["dir:sample-project"])
+        self.assertEqual(extract_repo_origins("no links here", fallback_name="sample-project"), ["dir:sample-project"])
