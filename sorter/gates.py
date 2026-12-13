@@ -28,7 +28,7 @@ QUARANTINE_UNSLOTTED = "quarantine/unslotted"
 # rclone_filters.txt is supposed to keep these out of hopper/ in the first place.
 THIRD_PARTY_MARKERS = ("Adala/", "ScholarScout")
 
-TEXT_SUFFIXES = (".ts", ".tsx", ".sh", ".md", ".json")
+TEXT_SUFFIXES = (".ts", ".tsx", ".sh", ".rs", ".md", ".json")
 
 
 @dataclass(frozen=True)
