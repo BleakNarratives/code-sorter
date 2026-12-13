@@ -1,0 +1,19 @@
+{
+  "_note": "STARTER manifest per OPENHANDS_CONTRACT.md deliverable 5. match_symbols/match_imports below are illustrative seeds based on molt-engines' known module names (engine/judge/fork/persona/prompt/runs/scoring/audit/crumbs/llm_api) -- tune against real symbol names before relying on this for live routing.",
+  "target": "molt-engines",
+  "slots": [
+    {
+      "bin": "core",
+      "match_symbols": ["Engine", "Judge", "Fork", "Persona", "Scoring", "Audit", "run_ring", "score"],
+      "match_imports": ["sqlite3", "hashlib", "dataclasses", "argparse"]
+    },
+    {
+      "bin": "tests",
+      "filename_patterns": ["test_*.py"]
+    },
+    {
+      "bin": "docs",
+      "filename_patterns": ["README.md", "ROADMAP.md", "QRD.md", "MOLT_V4_README.md"]
+    }
+  ]
+}
