@@ -167,9 +167,10 @@ def gate3_route(
         )
 
     if matched_target is None:
+        suffix = Path(source_path).suffix.lower() or "<none>"
         return GateResult(
             assigned_bin=QUARANTINE_UNSLOTTED,
-            reason="no manifest slot scored above zero",
+            reason=f"no manifest slot scored above zero (suffix={suffix})",
             gate_result="quarantined",
         )
 
