@@ -227,6 +227,7 @@ The suite has 97 tests covering gates, ledger, ingestor origins, AST unit extrac
 
 ## Privacy and Public Repo Safety
 
+- Agents and models must follow `AGENTS.md` (mirrored in `CLAUDE.md` and `GEMINI.md`).
 - Tracked files must not contain secrets, tokens, emails, or real device paths. Use placeholders such as `/path/to/sample` in tests and examples.
 - Do not commit `.env` files, keys, `sorter_staging_*.zip`, `staging/FULL_BLEAKDEV_HARVEST.py`, harvest dumps, `sorter_index.db`, `sorter_ledger.db`, or `sorter_events.jsonl`. `.gitignore` covers the common names, but check `git status` before every push.
 - Legacy scripts in `staging/` use placeholder paths. They are reference files only. They are not imported by the package and are not covered by the package safety guarantees. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.
