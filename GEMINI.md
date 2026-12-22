@@ -1,6 +1,6 @@
 # Agent Rules
 
-This repository is the clean copy of `code-sorter`. It is private until GitHub Support purges old objects. These rules apply to every model, tool, and agent.
+This repository is the public clean copy of `code-sorter`. These rules apply to every model, tool, and agent.
 
 ## Hard blocks
 
@@ -8,7 +8,8 @@ This repository is the clean copy of `code-sorter`. It is private until GitHub S
 - Never push a branch that contains `reconcile/openhands-contract` or old history from before the 2026-12-22 rewrite. Only push clean commits that descend from the current remote `main`.
 - If git reports unrelated histories, a forced update to an unknown commit, or commit `3ac2575`, stop and report it.
 - Never commit secrets, tokens, emails, real device paths, harvest dumps, zip bundles, ledger/index databases, or `.env` files. Use placeholders such as `/path/to/sample`.
-- Never force-push or change repository visibility. Keep the repo private until GitHub Support purges old objects or the repo is recreated from a clean clone.
+- Never force-push or change repository visibility. Keep the repo public and clean; never push old local history.
+- Never disable secret scanning or push protection.
 
 ## Before every commit
 
