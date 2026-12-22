@@ -6,6 +6,10 @@ source. Functions and methods nested inside another function are not
 extracted. Every unit carries its exact source slice, exact SHA-256, a
 comment/formatting-insensitive normalized SHA-256, and a token count.
 
+Also extracts references for dependency closure: file-level and local
+imports, call targets, and class base names. Import aliases and relative
+imports are expanded to dotted target names where possible.
+
 Stdlib only.
 """
 from __future__ import annotations
@@ -159,3 +163,215 @@ def extract_units(source: str, filename: str = "<string>") -> list[Unit]:
     units: list[Unit] = []
     _collect_units(tree.body, "", False, lines, units)
     return units
+
+
+@dataclass(frozen=True)
+class UnitRef:
+    """One import, call, or base reference found in a Python file."""
+
+    owner_qualname: str | None  # None means file-level (module scope)
+    kind: str  # "import" | "call" | "base"
+    target_name: str
+    line: int
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted_name(node.value)
+        if base:
+            return f"{base}.{node.attr}"
+        return None
+    if isinstance(node, ast.Subscript):
+        return _dotted_name(node.value)
+    return None
+
+
+def _apply_aliases(name: str, aliases: dict[str, str]) -> str:
+    head, sep, rest = name.partition(".")
+    mapped = aliases.get(head)
+    if mapped is None:
+        return name
+    return f"{mapped}{sep}{rest}" if rest else mapped
+
+
+def _relative_base(filename: str, level: int) -> str | None:
+    """Return the dotted package path for a relative import level."""
+    normalized = filename.replace("\\", "/")
+    parent = normalized.rsplit("/", 1)[0] if "/" in normalized else ""
+    parts = [part for part in parent.split("/") if part and part not in (".", "..")]
+    if level < 1 or level > len(parts):
+        return None
+    return ".".join(parts[: len(parts) - level + 1])
+
+
+def _import_targets(
+    imports: list[ast.AST], filename: str
+) -> tuple[list[tuple[str, int]], dict[str, str]]:
+    targets: list[tuple[str, int]] = []
+    aliases: dict[str, str] = {}
+    for node in imports:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                targets.append((alias.name, node.lineno))
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                aliases[bound] = alias.name if alias.asname else alias.name.split(".", 1)[0]
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if node.level:
+                base = _relative_base(filename, node.level)
+                if base is None:
+                    base = "." * node.level + module
+                elif module:
+                    base = f"{base}.{module}"
+            else:
+                base = module
+            for alias in node.names:
+                if alias.name == "*":
+                    if base:
+                        targets.append((base, node.lineno))
+                    continue
+                target = f"{base}.{alias.name}" if base else alias.name
+                targets.append((target, node.lineno))
+                bound = alias.asname or alias.name
+                aliases[bound] = target
+    return targets, aliases
+
+
+class _ImportCollector(ast.NodeVisitor):
+    def __init__(self, skip_defs: bool) -> None:
+        self.skip_defs = skip_defs
+        self.nodes: list[ast.AST] = []
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self.nodes.append(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self.nodes.append(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        if not self.skip_defs:
+            self.generic_visit(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        if not self.skip_defs:
+            self.generic_visit(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        if not self.skip_defs:
+            self.generic_visit(node)
+
+
+class _CallCollector(ast.NodeVisitor):
+    def __init__(self, skip_defs: bool) -> None:
+        self.skip_defs = skip_defs
+        self.targets: list[tuple[str, int]] = []
+
+    def visit_Call(self, node: ast.Call) -> None:
+        name = _dotted_name(node.func)
+        if name:
+            self.targets.append((name, node.lineno))
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        if not self.skip_defs:
+            self.generic_visit(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        if not self.skip_defs:
+            self.generic_visit(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        if not self.skip_defs:
+            self.generic_visit(node)
+
+
+def _collect_imports_from_statements(
+    statements: list[ast.stmt], skip_defs: bool
+) -> list[ast.AST]:
+    collector = _ImportCollector(skip_defs)
+    for statement in statements:
+        collector.visit(statement)
+    return collector.nodes
+
+
+def _collect_calls_from_statements(
+    statements: list[ast.stmt], skip_defs: bool, aliases: dict[str, str]
+) -> list[tuple[str, int]]:
+    collector = _CallCollector(skip_defs)
+    for statement in statements:
+        collector.visit(statement)
+    return [(_apply_aliases(name, aliases), line) for name, line in collector.targets]
+
+
+def _unit_refs(
+    node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+    qualname: str,
+    file_aliases: dict[str, str],
+    filename: str,
+) -> list[UnitRef]:
+    refs: list[UnitRef] = []
+    is_class = isinstance(node, ast.ClassDef)
+    import_nodes = _collect_imports_from_statements(node.body, skip_defs=is_class)
+    import_targets, local_aliases = _import_targets(import_nodes, filename)
+    aliases = {**file_aliases, **local_aliases}
+    for target, line in import_targets:
+        refs.append(UnitRef(qualname, "import", target, line))
+
+    if is_class:
+        for base in node.bases:
+            name = _dotted_name(base)
+            if name:
+                refs.append(
+                    UnitRef(qualname, "base", _apply_aliases(name, aliases), base.lineno)
+                )
+    calls = _collect_calls_from_statements(node.body, skip_defs=is_class, aliases=aliases)
+    for target, line in calls:
+        refs.append(UnitRef(qualname, "call", target, line))
+    return refs
+
+
+def _collect_unit_refs(
+    body: list[ast.stmt],
+    prefix: str,
+    in_class: bool,
+    file_aliases: dict[str, str],
+    filename: str,
+    out: list[UnitRef],
+) -> None:
+    for node in body:
+        if isinstance(node, ast.ClassDef):
+            qualname = f"{prefix}.{node.name}" if prefix else node.name
+            out.extend(_unit_refs(node, qualname, file_aliases, filename))
+            _collect_unit_refs(node.body, qualname, True, file_aliases, filename, out)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            qualname = f"{prefix}.{node.name}" if prefix else node.name
+            out.extend(_unit_refs(node, qualname, file_aliases, filename))
+        else:
+            for nested_body in _nested_statement_lists(node):
+                _collect_unit_refs(
+                    nested_body, prefix, in_class, file_aliases, filename, out
+                )
+
+
+def extract_refs(source: str, filename: str = "<string>") -> list[UnitRef]:
+    """Parse Python source and return import, call, and base references.
+
+    Raises SyntaxError (or ValueError for null bytes) when the source cannot
+    be parsed. The result is sorted by line, kind, target, and owner.
+    """
+    tree = ast.parse(source, filename=filename)
+    file_import_nodes = _collect_imports_from_statements(tree.body, skip_defs=True)
+    file_targets, file_aliases = _import_targets(file_import_nodes, filename)
+    refs: list[UnitRef] = [UnitRef(None, "import", target, line) for target, line in file_targets]
+    _collect_unit_refs(tree.body, "", False, file_aliases, filename, refs)
+    refs.sort(
+        key=lambda ref: (
+            ref.line,
+            ref.kind,
+            ref.target_name,
+            ref.owner_qualname or "",
+        )
+    )
+    return refs

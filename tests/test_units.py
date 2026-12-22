@@ -2,7 +2,7 @@ import hashlib
 import textwrap
 import unittest
 
-from sorter.units import Unit, code_tokens, extract_units, hash_tokens
+from sorter.units import Unit, UnitRef, code_tokens, extract_refs, extract_units, hash_tokens
 
 
 class TestExtractUnits(unittest.TestCase):
@@ -167,6 +167,76 @@ class TestNormalization(unittest.TestCase):
         tokens = code_tokens("# comment\ndef f():\n    return 1  # tail\n")
         self.assertEqual(tokens, ["def", "f", "(", ")", ":", "return", "1"])
         self.assertEqual(hash_tokens(tokens), hash_tokens(list(tokens)))
+
+
+class TestExtractRefs(unittest.TestCase):
+    def test_imports_calls_bases_and_aliases(self):
+        source = textwrap.dedent(
+            """\
+            import os.path
+            import pkg.util as u
+            from pkg.other import helper as h
+
+            class Base:
+                pass
+
+            class Engine(Base):
+                def run(self):
+                    return h(u.make()) + self.step()
+
+                def step(self):
+                    return 1
+            """
+        )
+        refs = extract_refs(source, filename="pkg/mod.py")
+        triples = {(ref.owner_qualname, ref.kind, ref.target_name) for ref in refs}
+        self.assertIn((None, "import", "os.path"), triples)
+        self.assertIn((None, "import", "pkg.util"), triples)
+        self.assertIn((None, "import", "pkg.other.helper"), triples)
+        self.assertIn(("Engine", "base", "Base"), triples)
+        self.assertIn(("Engine.run", "call", "pkg.other.helper"), triples)
+        self.assertIn(("Engine.run", "call", "pkg.util.make"), triples)
+        self.assertIn(("Engine.run", "call", "self.step"), triples)
+        self.assertTrue(all(isinstance(ref, UnitRef) for ref in refs))
+        import_line = next(
+            ref.line for ref in refs if ref.kind == "import" and ref.target_name == "os.path"
+        )
+        self.assertEqual(import_line, 1)
+
+    def test_local_imports_and_relative_imports(self):
+        source = textwrap.dedent(
+            """\
+            from .util import helper
+            from ..base import Thing
+
+            def use():
+                import json
+                return helper(), json.dumps({})
+            """
+        )
+        refs = extract_refs(source, filename="pkg/sub/mod.py")
+        self.assertIn((None, "import", "pkg.sub.util.helper"), {
+            (ref.owner_qualname, ref.kind, ref.target_name) for ref in refs
+        })
+        self.assertIn((None, "import", "pkg.base.Thing"), {
+            (ref.owner_qualname, ref.kind, ref.target_name) for ref in refs
+        })
+        triples = {(ref.owner_qualname, ref.kind, ref.target_name) for ref in refs}
+        self.assertIn(("use", "import", "json"), triples)
+        self.assertIn(("use", "call", "pkg.sub.util.helper"), triples)
+        self.assertIn(("use", "call", "json.dumps"), triples)
+
+    def test_class_body_calls_are_not_double_counted_with_methods(self):
+        source = textwrap.dedent(
+            """\
+            class C:
+                def m(self):
+                    return len([])
+            """
+        )
+        refs = extract_refs(source)
+        calls = [ref for ref in refs if ref.kind == "call"]
+        self.assertEqual([(ref.owner_qualname, ref.target_name) for ref in calls], [("C.m", "len")])
 
 
 if __name__ == "__main__":

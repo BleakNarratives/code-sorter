@@ -13,6 +13,10 @@ from sorter.index import (
     build_index,
     decode_python_bytes,
     main,
+    outline_file,
+    read_index_status,
+    search_units,
+    update_index,
 )
 from sorter.units import extract_units
 
@@ -277,6 +281,225 @@ class TestIndexCli(unittest.TestCase):
                     main([str(Path(tmp) / "missing")])
             self.assertEqual(ctx.exception.code, 2)
             self.assertIn("not a directory", err.getvalue())
+
+
+class TestRefsAndSchemaV2(unittest.TestCase):
+    def test_refs_are_stored_for_imports_calls_and_bases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            (root / "pkg").mkdir(parents=True)
+            (root / "pkg" / "b.py").write_text(
+                "def helper():\n    return 1\n", encoding="utf-8"
+            )
+            (root / "pkg" / "a.py").write_text(
+                textwrap.dedent(
+                    """\
+                    import os
+                    from pkg.b import helper
+
+                    class Base:
+                        pass
+
+                    class Engine(Base):
+                        def run(self):
+                            return helper() + self.step()
+
+                        def step(self):
+                            return len([])
+                    """
+                ),
+                encoding="utf-8",
+            )
+            db_path = Path(tmp) / "index.db"
+            stats = build_index(root, db_path)
+            self.assertEqual(SCHEMA_VERSION, 2)
+            self.assertEqual(stats.refs, 6)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT f.path, u.qualname, r.kind, r.target_name
+                    FROM refs AS r
+                    JOIN files AS f ON f.id = r.file_id
+                    LEFT JOIN units AS u ON u.id = r.src_unit
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+            self.assertEqual(
+                set(rows),
+                {
+                    ("pkg/a.py", None, "import", "os"),
+                    ("pkg/a.py", None, "import", "pkg.b.helper"),
+                    ("pkg/a.py", "Engine", "base", "Base"),
+                    ("pkg/a.py", "Engine.run", "call", "pkg.b.helper"),
+                    ("pkg/a.py", "Engine.run", "call", "self.step"),
+                    ("pkg/a.py", "Engine.step", "call", "len"),
+                },
+            )
+
+    def test_parse_failed_file_has_no_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            root.mkdir()
+            (root / "broken.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            db_path = Path(tmp) / "index.db"
+            stats = build_index(root, db_path)
+            self.assertEqual(stats.parse_errors, 1)
+            self.assertEqual(stats.refs, 0)
+
+
+class TestIndexUpdateAndStatus(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "project"
+        self.root.mkdir()
+        self.db_path = Path(self._tmp.name) / "index.db"
+        (self.root / "a.py").write_text(
+            "import os\n\ndef alpha():\n    return 1\n", encoding="utf-8"
+        )
+        (self.root / "b.py").write_text(
+            "def beta():\n    return 2\n", encoding="utf-8"
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_update_unchanged_leaves_database_untouched(self):
+        build_index(self.root, self.db_path)
+        before = self.db_path.read_bytes()
+        stats = update_index(self.root, self.db_path)
+        self.assertFalse(stats.rebuilt)
+        self.assertEqual(stats.changed, 0)
+        self.assertEqual(stats.files, 2)
+        self.assertEqual(stats.units, 2)
+        self.assertEqual(stats.refs, 1)
+        self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_update_rebuilds_on_add_modify_remove(self):
+        build_index(self.root, self.db_path)
+        (self.root / "a.py").write_text(
+            "import os\nimport json\n\ndef alpha():\n    return 3\n", encoding="utf-8"
+        )
+        (self.root / "b.py").unlink()
+        (self.root / "c.py").write_text(
+            "def gamma():\n    return 4\n", encoding="utf-8"
+        )
+        stats = update_index(self.root, self.db_path)
+        self.assertTrue(stats.rebuilt)
+        self.assertEqual((stats.added, stats.modified, stats.removed), (1, 1, 1))
+        self.assertEqual(stats.changed, 3)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            paths = [row[0] for row in conn.execute("SELECT path FROM files ORDER BY path")]
+        finally:
+            conn.close()
+        self.assertEqual(paths, ["a.py", "c.py"])
+        self.assertEqual(read_index_status(self.db_path).refs, 2)
+
+    def test_update_rebuilds_old_schema_index(self):
+        build_index(self.root, self.db_path)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+            conn.commit()
+        finally:
+            conn.close()
+        stats = update_index(self.root, self.db_path)
+        self.assertTrue(stats.rebuilt)
+        self.assertEqual(read_index_status(self.db_path).schema_version, SCHEMA_VERSION)
+
+    def test_status_reports_counts_and_validates_database(self):
+        build_index(self.root, self.db_path)
+        status = read_index_status(self.db_path)
+        self.assertEqual(status.schema_version, SCHEMA_VERSION)
+        self.assertEqual(status.files, 2)
+        self.assertEqual(status.units, 2)
+        self.assertEqual(status.refs, 1)
+        self.assertEqual(status.parse_errors, 0)
+        self.assertGreater(status.size_bytes, 0)
+        with self.assertRaises(FileNotFoundError):
+            read_index_status(Path(self._tmp.name) / "missing.db")
+        bad = Path(self._tmp.name) / "bad.db"
+        bad.write_text("not sqlite", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            read_index_status(bad)
+
+
+class TestSearchAndOutline(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "project"
+        (self.root / "pkg").mkdir(parents=True)
+        (self.root / "pkg" / "a.py").write_text(
+            textwrap.dedent(
+                """\
+                import os
+                from pkg.b import helper
+
+                class Engine:
+                    \"\"\"Unique marker alpha_zebra.\"\"\"
+
+                    def run_ring(self):
+                        return helper() + len([])
+
+                def lonely(value):
+                    return value + 1
+                """
+            ),
+            encoding="utf-8",
+        )
+        (self.root / "pkg" / "b.py").write_text(
+            "def helper():\n    return 5\n", encoding="utf-8"
+        )
+        self.db_path = Path(self._tmp.name) / "index.db"
+        build_index(self.root, self.db_path)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_search_units_and_kind_filter(self):
+        before = self.db_path.read_bytes()
+        results = search_units(self.db_path, "alpha_zebra")
+        self.assertEqual([(unit.kind, unit.qualname) for unit in results], [("class", "Engine")])
+        results = search_units(self.db_path, "run_ring")
+        self.assertIn("Engine.run_ring", [unit.qualname for unit in results])
+        functions = search_units(self.db_path, "helper", kind="function")
+        self.assertIn("helper", [unit.qualname for unit in functions])
+        self.assertTrue(all(unit.kind == "function" for unit in functions))
+        limited = search_units(self.db_path, "helper", limit=1)
+        self.assertEqual(len(limited), 1)
+        self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_search_validation(self):
+        with self.assertRaises(ValueError):
+            search_units(self.db_path, "   ")
+        with self.assertRaises(ValueError):
+            search_units(self.db_path, "helper", lang="rust")
+        with self.assertRaises(ValueError):
+            search_units(self.db_path, "helper", kind="module")
+        with self.assertRaises(ValueError):
+            search_units(self.db_path, "helper", limit=0)
+        with self.assertRaises(FileNotFoundError):
+            search_units(Path(self._tmp.name) / "missing.db", "helper")
+
+    def test_outline_lists_imports_and_units_in_order(self):
+        before = self.db_path.read_bytes()
+        outline = outline_file(self.db_path, "pkg/a.py")
+        self.assertEqual(outline.path, "pkg/a.py")
+        self.assertIsNone(outline.parse_error)
+        self.assertEqual(
+            [(item["target"], item["line"]) for item in outline.imports],
+            [("os", 1), ("pkg.b.helper", 2)],
+        )
+        self.assertEqual(
+            [(unit.kind, unit.qualname) for unit in outline.units],
+            [("class", "Engine"), ("method", "Engine.run_ring"), ("function", "lonely")],
+        )
+        self.assertEqual(outline_file(self.db_path, str(self.root / "pkg" / "a.py")).path, "pkg/a.py")
+        self.assertEqual(self.db_path.read_bytes(), before)
+        with self.assertRaises(FileNotFoundError):
+            outline_file(self.db_path, "pkg/missing.py")
 
 
 if __name__ == "__main__":

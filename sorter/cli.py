@@ -1,0 +1,517 @@
+"""sorter.cli -- one command line for index, search, dupes, outline, modules,
+and gate routing.
+
+Entrypoint: ``python3 -m sorter`` (or ``python3 -m sorter.cli``).
+The command is named ``sorter`` to avoid colliding with Galli's ``gate``
+command. Stdlib only.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sqlite3
+from pathlib import Path
+from typing import Sequence
+
+from sorter.gates import route_file
+from sorter.index import (
+    DEFAULT_DB_NAME,
+    DEFAULT_EXCLUDED_DIRS,
+    build_index,
+    outline_file,
+    read_index_status,
+    search_units,
+    update_index,
+)
+from sorter.ledger import Ledger, LedgerEntry
+from sorter.modules import (
+    extract_module,
+    format_plan,
+    plan_module,
+)
+from sorter.similar import (
+    DEFAULT_MIN_SCORE,
+    find_duplicates,
+    format_report,
+)
+
+
+def _add_db(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--db",
+        default=DEFAULT_DB_NAME,
+        metavar="PATH",
+        help=f"SQLite index file (default: {DEFAULT_DB_NAME})",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sorter",
+        description="Local Python code index, duplicate search, module planner, "
+        "and gate router. Stdlib only.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    index_parser = sub.add_parser("index", help="Build, update, or inspect an index")
+    index_sub = index_parser.add_subparsers(dest="index_command", required=True)
+
+    build_parser_ = index_sub.add_parser("build", help="Build a fresh index atomically")
+    build_parser_.add_argument("--root", required=True, metavar="DIR", help="Folder to scan")
+    _add_db(build_parser_)
+    build_parser_.add_argument(
+        "--exclude-dir",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Extra directory name to skip; repeatable",
+    )
+    build_parser_.add_argument("--json", action="store_true", help="Print JSON")
+
+    update_parser = index_sub.add_parser(
+        "update", help="Update the index if .py files changed"
+    )
+    update_parser.add_argument("--root", required=True, metavar="DIR", help="Folder to scan")
+    _add_db(update_parser)
+    update_parser.add_argument(
+        "--exclude-dir",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Extra directory name to skip; repeatable",
+    )
+    update_parser.add_argument("--json", action="store_true", help="Print JSON")
+
+    status_parser = index_sub.add_parser("status", help="Show index metadata and counts")
+    _add_db(status_parser)
+    status_parser.add_argument("--json", action="store_true", help="Print JSON")
+
+    search_parser = sub.add_parser("search", help="Full-text search indexed units")
+    search_parser.add_argument("query", help="Words to match")
+    _add_db(search_parser)
+    search_parser.add_argument(
+        "--kind",
+        choices=["class", "function", "method"],
+        default=None,
+        help="Only return this unit kind",
+    )
+    search_parser.add_argument(
+        "--lang", default="python", help="Source language (only python is indexed)"
+    )
+    search_parser.add_argument(
+        "--limit", type=int, default=20, help="Maximum results (default: 20)"
+    )
+    search_parser.add_argument("--json", action="store_true", help="Print JSON")
+
+    dupes_parser = sub.add_parser("dupes", help="Find duplicate and near-duplicate units")
+    _add_db(dupes_parser)
+    dupes_parser.add_argument(
+        "--min-score",
+        type=float,
+        default=DEFAULT_MIN_SCORE,
+        help=f"Minimum near-duplicate score, 0..1 (default: {DEFAULT_MIN_SCORE:.2f})",
+    )
+    dupes_parser.add_argument("--json", action="store_true", help="Print JSON")
+
+    outline_parser = sub.add_parser("outline", help="Show one indexed file's outline")
+    outline_parser.add_argument("file", help="File path relative to the index root")
+    _add_db(outline_parser)
+    outline_parser.add_argument("--json", action="store_true", help="Print JSON")
+
+    modules_parser = sub.add_parser("modules", help="Plan or extract a module")
+    modules_sub = modules_parser.add_subparsers(dest="modules_command", required=True)
+    for name, help_text in (
+        ("plan", "Build a frozen dependency plan without writing files"),
+        ("extract", "Write a module under --out with enabled=false"),
+    ):
+        module_parser = modules_sub.add_parser(name, help=help_text)
+        module_parser.add_argument("group", nargs="?", type=int, help="Duplicate group ID")
+        module_parser.add_argument(
+            "--unit", type=int, default=None, help="Seed with one unit ID instead"
+        )
+        _add_db(module_parser)
+        module_parser.add_argument(
+            "--min-score",
+            type=float,
+            default=DEFAULT_MIN_SCORE,
+            help=f"Minimum near-duplicate score for groups (default: {DEFAULT_MIN_SCORE:.2f})",
+        )
+        module_parser.add_argument("--json", action="store_true", help="Print JSON")
+        if name == "extract":
+            module_parser.add_argument(
+                "--out", required=True, metavar="DIR", help="Output directory"
+            )
+            module_parser.add_argument(
+                "--dry-run", action="store_true", help="Print the plan and write nothing"
+            )
+
+    route_parser = sub.add_parser(
+        "route", help="Route files through Gates 1-3 and record the ledger"
+    )
+    route_parser.add_argument("paths", nargs="+", metavar="PATH", help="File or folder")
+    route_parser.add_argument(
+        "--root", default=".", metavar="DIR", help="Ledger root directory (default: .)"
+    )
+    route_parser.add_argument(
+        "--manifests",
+        default="manifests",
+        metavar="DIR",
+        help="Directory of manifest *.json files (default: manifests)",
+    )
+    route_parser.add_argument(
+        "--dry-run", action="store_true", help="Do not write to the ledger"
+    )
+    route_parser.add_argument("--json", action="store_true", help="Print JSON")
+    return parser
+
+
+def _print_json(data: object) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _format_outline(outline) -> str:
+    lines = [
+        f"file {outline.path} lines={outline.line_count} units={len(outline.units)} "
+        f"sha256={outline.sha256}"
+    ]
+    if outline.parse_error:
+        lines.append(f"parse_error: {outline.parse_error}")
+    lines.append("imports:")
+    if not outline.imports:
+        lines.append("  (none)")
+    for item in outline.imports:
+        lines.append(f"  line {item['line']}: import {item['target']}")
+    lines.append("units:")
+    if not outline.units:
+        lines.append("  (none)")
+    for unit in outline.units:
+        lines.append(
+            f"  {unit.start_line}-{unit.end_line} {unit.kind} {unit.qualname} "
+            f"(unit {unit.unit_id})"
+        )
+    return "\n".join(lines)
+
+
+def load_manifests(manifests_dir: str | os.PathLike[str]) -> dict[str, dict]:
+    """Load every *.json manifest in a directory, keyed by target name."""
+    path = Path(manifests_dir)
+    if not path.is_dir():
+        raise NotADirectoryError(f"manifest directory not found: {path}")
+    manifests: dict[str, dict] = {}
+    for file_path in sorted(path.glob("*.json")):
+        try:
+            data = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot read manifest {file_path}: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("slots"), list):
+            raise ValueError(f"manifest {file_path} must be an object with a slots list")
+        target = data.get("target") or file_path.stem
+        if not isinstance(target, str) or not target:
+            raise ValueError(f"manifest {file_path} has an invalid target")
+        if target in manifests:
+            raise ValueError(f"duplicate manifest target {target!r}")
+        manifests[target] = data
+    if not manifests:
+        raise ValueError(f"no manifest *.json files found in {path}")
+    return manifests
+
+
+def collect_route_files(paths: Sequence[str]) -> list[Path]:
+    """Expand file/folder arguments to regular files, skipping excluded dirs."""
+    files: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        files.append(path)
+
+    for raw in paths:
+        path = Path(raw)
+        if path.is_file():
+            add(path)
+            continue
+        if path.is_dir():
+            for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+                base = Path(dirpath)
+                dirnames[:] = sorted(
+                    name
+                    for name in dirnames
+                    if name not in DEFAULT_EXCLUDED_DIRS and not (base / name).is_symlink()
+                )
+                for name in sorted(filenames):
+                    file_path = base / name
+                    if file_path.is_symlink() or not file_path.is_file():
+                        continue
+                    add(file_path)
+            continue
+        raise FileNotFoundError(f"path not found: {raw}")
+    return files
+
+
+class _ReadOnlyLedger:
+    """Minimal read-only ledger lookup for route --dry-run."""
+
+    def __init__(self, root: Path) -> None:
+        self.db_path = Path(root) / "sorter_ledger.db"
+        self._conn: sqlite3.Connection | None = None
+        if self.db_path.is_file():
+            try:
+                uri = self.db_path.resolve().as_uri() + "?mode=ro"
+                conn = sqlite3.connect(uri, uri=True)
+                conn.execute("SELECT 1 FROM ledger LIMIT 1").fetchall()
+                self._conn = conn
+            except sqlite3.Error:
+                if self._conn is not None:
+                    self._conn.close()
+                self._conn = None
+
+    def get_by_sha256(self, sha256: str) -> LedgerEntry | None:
+        if self._conn is None:
+            return None
+        try:
+            row = self._conn.execute(
+                "SELECT sha256, source_path, size, gate_result, assigned_bin, "
+                "reason, timestamp FROM ledger WHERE sha256 = ?",
+                (sha256,),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        return LedgerEntry(*row) if row is not None else None
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+
+def _cmd_index(args: argparse.Namespace) -> None:
+    if args.index_command == "build":
+        stats = build_index(args.root, args.db, extra_excluded_dirs=args.exclude_dir)
+        if args.json:
+            _print_json(
+                {
+                    "root": stats.root,
+                    "db_path": stats.db_path,
+                    "files": stats.files,
+                    "units": stats.units,
+                    "refs": stats.refs,
+                    "parse_errors": stats.parse_errors,
+                }
+            )
+        else:
+            print(
+                f"indexed files={stats.files} units={stats.units} refs={stats.refs} "
+                f"parse_errors={stats.parse_errors} db={stats.db_path}"
+            )
+        return
+
+    if args.index_command == "update":
+        stats = update_index(args.root, args.db, extra_excluded_dirs=args.exclude_dir)
+        if args.json:
+            _print_json(stats.to_dict())
+        else:
+            state = "rebuilt" if stats.rebuilt else "up-to-date"
+            print(
+                f"updated {state} changed={stats.changed} added={stats.added} "
+                f"modified={stats.modified} removed={stats.removed} "
+                f"files={stats.files} units={stats.units} refs={stats.refs} "
+                f"parse_errors={stats.parse_errors} db={stats.db_path}"
+            )
+        return
+
+    status = read_index_status(args.db)
+    if args.json:
+        _print_json(status.to_dict())
+    else:
+        print(
+            f"index schema_version={status.schema_version} files={status.files} "
+            f"units={status.units} refs={status.refs} "
+            f"parse_errors={status.parse_errors} root={status.root} "
+            f"size_bytes={status.size_bytes} db={status.db_path}"
+        )
+
+
+def _cmd_search(args: argparse.Namespace) -> None:
+    units = search_units(
+        args.db,
+        args.query,
+        kind=args.kind,
+        lang=args.lang,
+        limit=args.limit,
+    )
+    if args.json:
+        _print_json(
+            {
+                "query": args.query,
+                "kind": args.kind,
+                "lang": args.lang,
+                "count": len(units),
+                "results": [unit.to_dict() for unit in units],
+            }
+        )
+        return
+    print(f"search results={len(units)} query={args.query!r}")
+    if not units:
+        print("  no matches")
+        return
+    for unit in units:
+        print(
+            f"  {unit.path}:{unit.start_line}-{unit.end_line} "
+            f"{unit.kind} {unit.qualname} (unit {unit.unit_id})"
+        )
+
+
+def _cmd_dupes(args: argparse.Namespace) -> None:
+    report = find_duplicates(args.db, min_score=args.min_score)
+    if args.json:
+        _print_json(report.to_dict())
+    else:
+        print(format_report(report))
+
+
+def _cmd_outline(args: argparse.Namespace) -> None:
+    outline = outline_file(args.db, args.file)
+    if args.json:
+        _print_json(outline.to_dict())
+    else:
+        print(_format_outline(outline))
+
+
+def _cmd_modules(args: argparse.Namespace) -> None:
+    if (args.group is None) == (args.unit is None):
+        raise ValueError("give exactly one of GROUP or --unit UNIT")
+    plan = plan_module(
+        args.db,
+        group_id=args.group,
+        unit_id=args.unit,
+        min_score=args.min_score,
+    )
+    if args.modules_command == "plan":
+        if args.json:
+            _print_json(plan.to_dict())
+        else:
+            print(format_plan(plan))
+        return
+
+    extract_module(plan, args.out, dry_run=args.dry_run)
+    if args.dry_run:
+        if args.json:
+            data = plan.to_dict()
+            data["dry_run"] = True
+            data["out"] = str(Path(args.out))
+            _print_json(data)
+        else:
+            print(format_plan(plan))
+            print("dry-run: no files written")
+        return
+    if args.json:
+        data = plan.to_dict()
+        data["dry_run"] = False
+        data["out"] = str(Path(args.out))
+        _print_json(data)
+    else:
+        print(
+            f"extracted name={plan.name} out={args.out} "
+            f"files={len(plan.files)} units={len(plan.units)} enabled=false"
+        )
+
+
+def _cmd_route(args: argparse.Namespace) -> None:
+    manifests = load_manifests(args.manifests)
+    files = collect_route_files(args.paths)
+    results: list[dict[str, object]] = []
+    root = Path(args.root)
+    if args.dry_run:
+        read_ledger = _ReadOnlyLedger(root)
+        try:
+            for file_path in files:
+                raw = file_path.read_bytes()
+                sha256 = hashlib.sha256(raw).hexdigest()
+                text = raw.decode("utf-8", errors="replace")
+                source_path = str(file_path)
+                result = route_file(
+                    sha256, source_path, text, read_ledger, manifests  # type: ignore[arg-type]
+                )
+                results.append(
+                    {
+                        "path": source_path,
+                        "sha256": sha256,
+                        "size": len(raw),
+                        "gate_result": result.gate_result,
+                        "assigned_bin": result.assigned_bin,
+                        "reason": result.reason,
+                        "recorded": False,
+                        "dry_run": True,
+                    }
+                )
+        finally:
+            read_ledger.close()
+    else:
+        with Ledger(root) as ledger:
+            for file_path in files:
+                raw = file_path.read_bytes()
+                sha256 = hashlib.sha256(raw).hexdigest()
+                text = raw.decode("utf-8", errors="replace")
+                source_path = str(file_path)
+                result = route_file(sha256, source_path, text, ledger, manifests)
+                ledger.record(
+                    sha256,
+                    source_path,
+                    len(raw),
+                    result.gate_result,
+                    result.assigned_bin,
+                    result.reason,
+                )
+                results.append(
+                    {
+                        "path": source_path,
+                        "sha256": sha256,
+                        "size": len(raw),
+                        "gate_result": result.gate_result,
+                        "assigned_bin": result.assigned_bin,
+                        "reason": result.reason,
+                        "recorded": True,
+                        "dry_run": False,
+                    }
+                )
+
+    if args.json:
+        _print_json({"root": str(root), "dry_run": args.dry_run, "results": results})
+        return
+    for item in results:
+        print(
+            f"{item['gate_result']} {item['assigned_bin']} {item['path']} "
+            f"| {item['reason']}"
+        )
+    if args.dry_run:
+        print("dry-run: ledger was not written")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "index":
+            _cmd_index(args)
+        elif args.command == "search":
+            _cmd_search(args)
+        elif args.command == "dupes":
+            _cmd_dupes(args)
+        elif args.command == "outline":
+            _cmd_outline(args)
+        elif args.command == "modules":
+            _cmd_modules(args)
+        elif args.command == "route":
+            _cmd_route(args)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        parser.error(str(exc))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
