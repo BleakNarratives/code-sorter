@@ -26,6 +26,16 @@ class IngestorSafetyTest(unittest.TestCase):
         self.assertTrue(is_excluded(".GIT/config"))
         self.assertFalse(is_excluded("src/app.py"))
 
+    def test_nested_git_and_node_modules_are_excluded_at_any_depth(self) -> None:
+        self.assertTrue(is_excluded("repo/.git/config"))
+        self.assertTrue(is_excluded("repo/packages/app/.git/config"))
+        self.assertTrue(is_excluded("repo/.GIT/hooks/pre-commit"))
+        self.assertTrue(is_excluded("repo/node_modules/pkg/index.js"))
+        self.assertTrue(is_excluded("repo/packages/app/node_modules/pkg/index.js"))
+        self.assertFalse(is_excluded("repo/.github/workflows/ci.yml"))
+        self.assertFalse(is_excluded("repo/.gitignore"))
+        self.assertFalse(is_excluded("src/git/config.py"))
+
     def test_default_runner_turns_rclone_error_into_ingest_error(self) -> None:
         error = subprocess.CalledProcessError(1, ["rclone"], stderr="remote failed")
         with mock.patch("sorter.ingestor.subprocess.run", side_effect=error):

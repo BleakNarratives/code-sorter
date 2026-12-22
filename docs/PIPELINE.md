@@ -13,7 +13,7 @@ This document defines the contract for the next phase. It is not implemented yet
 7. A separate verifier checks the result from disk. It does not trust the worker process.
 8. Rollback removes only outputs listed in the job journal. Originals are the rollback source.
 9. Downloaded code is never executed. Unknown archives are not unpacked automatically.
-10. The core stays Python standard-library only and MIT. rclone stays the storage adapter.
+10. The core stays Python standard-library only and MIT. rclone stays the storage adapter behind the thin wrapper described in `docs/DRIVE_WRAPPER.md`.
 
 ## Stages
 

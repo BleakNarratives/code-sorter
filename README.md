@@ -209,6 +209,7 @@ PYTHONPATH=. python3 -m sorter catalog build --root data/hopper --out data/catal
 - An existing local file is trusted only when its manifest record matches the current size and SHA-256. Otherwise it is marked `needs_verify` and is not overwritten.
 - Each download goes to a temporary file in the destination folder. The size must match the planned size. The file is renamed into place only after the check, and an existing destination is never overwritten.
 - `reject_unsafe_path` covers Windows-invalid names, reserved names, traversal, long paths, and other portable-path failures. `reject_path_conflict` covers case-only, Unicode-normalization, and file-vs-folder collisions.
+- Exclusion patterns match at any depth. For example, `repo/.git/config` and `repo/packages/app/node_modules/pkg/index.js` are skipped, not only top-level folders.
 - `catalog build` detects repositories by `.git`, common project manifests, or README clone URLs. It records origins, detected license files or manifest license fields, file counts, and unassigned files. It rejects a non-empty `--out` directory and never changes the hopper.
 - Remote writes, remote delete, remote move, overwrite, approval, apply, and rollback are not implemented. Read `docs/PIPELINE.md` for the contract for that phase, and `docs/WINDOWS_HANDOFF.md` for the Windows 10 test steps.
 
@@ -268,7 +269,7 @@ Run the full suite from the repository root:
 PYTHONPATH=. python3 -m unittest discover -s tests -v
 ```
 
-The suite has 134 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, the unified CLI including dry-run route behavior, preflight checks, portable path and collision rules, symlink escapes, hopper manifest verification, download size checks, no-overwrite behavior, batch ingest, case-insensitive secret exclusions, source catalog and attribution, and license text detection.
+The suite has 135 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, the unified CLI including dry-run route behavior, preflight checks, portable path and collision rules, symlink escapes, hopper manifest verification, download size checks, no-overwrite behavior, batch ingest, case-insensitive secret exclusions, source catalog and attribution, and license text detection.
 
 ## Privacy and Public Repo Safety
 
@@ -284,7 +285,7 @@ The suite has 134 tests covering gates, ledger, ingestor origins, AST unit extra
 ## Repository Layout
 
 - `sorter/`: maintained package code (`units.py`, `index.py`, `similar.py`, `modules.py`, `cli.py`, `gates.py`, `ledger.py`, `ingestor.py`, `hopper.py`, `safe_paths.py`, `doctor.py`, `catalog.py`).
-- `docs/`: `WINDOWS_HANDOFF.md` (Windows 10 test steps and clean-copy rules) and `PIPELINE.md` (safe apply/verify/rollback contract for the next phase).
+- `docs/`: `WINDOWS_HANDOFF.md` (Windows 10 test steps and clean-copy rules), `PIPELINE.md` (safe apply/verify/rollback contract for the next phase), and `DRIVE_WRAPPER.md` (thin Drive wrapper design and Galli boundary).
 - `manifests/`: starter slot manifests.
 - `tests/`: `unittest` suite.
 - `staging/`: legacy Android scripts kept for reference, with placeholder paths. They are not imported by the package and are not covered by the package safety guarantees. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.

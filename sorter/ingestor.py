@@ -96,15 +96,25 @@ def list_remote(remote: str, runner: RunnerType = default_runner) -> list[Remote
     return entries
 
 
+def _matches_excluded_dir(folded_path: str, dir_glob: str) -> bool:
+    """Return True when an ancestor directory matches ``dir_glob`` at any depth."""
+    directories = folded_path.split("/")[:-1]
+    if "/" in dir_glob:
+        return any(
+            fnmatch.fnmatchcase("/".join(directories[: index + 1]), dir_glob)
+            for index in range(len(directories))
+        )
+    return any(fnmatch.fnmatchcase(name, dir_glob) for name in directories)
+
+
 def is_excluded(path: str, patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS) -> bool:
     folded_path = path.casefold()
-    top_dir = folded_path.split("/", 1)[0]
     basename = folded_path.rsplit("/", 1)[-1]
     for pattern in patterns:
         folded_pattern = pattern.casefold()
         if folded_pattern.endswith("/**"):
             dir_glob = folded_pattern[: -len("/**")]
-            if "/" in folded_path and fnmatch.fnmatchcase(top_dir, dir_glob):
+            if _matches_excluded_dir(folded_path, dir_glob):
                 return True
         elif fnmatch.fnmatchcase(folded_path, folded_pattern) or fnmatch.fnmatchcase(
             basename, folded_pattern
