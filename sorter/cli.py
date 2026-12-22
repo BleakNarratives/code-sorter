@@ -12,10 +12,20 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Sequence
 
+from sorter.catalog import build_catalog, write_catalog
+from sorter.doctor import doctor_failed, run_doctor, status_label
 from sorter.gates import route_file
+from sorter.hopper import default_manifest_path, read_hopper_manifest
+from sorter.ingestor import (
+    DEFAULT_BATCH_SIZE,
+    execute_batch,
+    list_remote,
+    plan_batch,
+)
 from sorter.index import (
     DEFAULT_DB_NAME,
     DEFAULT_EXCLUDED_DIRS,
@@ -51,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sorter",
         description="Local Python code index, duplicate search, module planner, "
-        "and gate router. Stdlib only.",
+        "gate router, guarded downloads, source catalog, and preflight. Stdlib only.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -164,6 +174,78 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Do not write to the ledger"
     )
     route_parser.add_argument("--json", action="store_true", help="Print JSON")
+
+    doctor_parser = sub.add_parser(
+        "doctor", help="Run local preflight checks without touching remotes"
+    )
+    doctor_parser.add_argument(
+        "--root", default=".", metavar="DIR", help="Working directory to check"
+    )
+    doctor_parser.add_argument(
+        "--require-rclone",
+        action="store_true",
+        help="Fail when rclone is not on PATH",
+    )
+    doctor_parser.add_argument(
+        "--min-free-mb",
+        type=int,
+        default=50,
+        help="Minimum free disk space in MB (default: 50)",
+    )
+    doctor_parser.add_argument("--json", action="store_true", help="Print JSON")
+
+    ingest_parser = sub.add_parser(
+        "ingest", help="Plan or run guarded rclone downloads"
+    )
+    ingest_sub = ingest_parser.add_subparsers(dest="ingest_command", required=True)
+    for ingest_name in ("plan", "pull"):
+        ingest_item = ingest_sub.add_parser(
+            ingest_name,
+            help="Plan one download batch"
+            if ingest_name == "plan"
+            else "Download verified batches; dry-run unless --execute is given",
+        )
+        ingest_item.add_argument("--remote", required=True, metavar="REMOTE")
+        ingest_item.add_argument("--hopper", required=True, metavar="DIR")
+        ingest_item.add_argument(
+            "--manifest",
+            default=None,
+            metavar="FILE",
+            help="Verified hopper JSONL manifest (default: beside hopper)",
+        )
+        ingest_item.add_argument(
+            "--batch-size",
+            type=int,
+            default=DEFAULT_BATCH_SIZE,
+            help=f"New files per batch (default: {DEFAULT_BATCH_SIZE})",
+        )
+        ingest_item.add_argument("--json", action="store_true", help="Print JSON")
+        if ingest_name == "pull":
+            ingest_item.add_argument(
+                "--execute",
+                action="store_true",
+                help="Download files; without this flag the command is a dry-run",
+            )
+            ingest_item.add_argument(
+                "--batches",
+                type=int,
+                default=1,
+                help="Number of batches to process; 0 means until complete (default: 1)",
+            )
+
+    catalog_parser = sub.add_parser(
+        "catalog", help="Detect repositories and write an attribution report"
+    )
+    catalog_sub = catalog_parser.add_subparsers(dest="catalog_command", required=True)
+    catalog_build = catalog_sub.add_parser(
+        "build", help="Scan a local hopper and write catalog.json plus ATTRIBUTION.md"
+    )
+    catalog_build.add_argument("--root", required=True, metavar="DIR")
+    catalog_build.add_argument("--out", required=True, metavar="DIR")
+    catalog_build.add_argument(
+        "--dry-run", action="store_true", help="Scan only; write no files"
+    )
+    catalog_build.add_argument("--json", action="store_true", help="Print JSON")
     return parser
 
 
@@ -492,9 +574,186 @@ def _cmd_route(args: argparse.Namespace) -> None:
         print("dry-run: ledger was not written")
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    checks = run_doctor(
+        args.root,
+        require_rclone=args.require_rclone,
+        min_free_mb=args.min_free_mb,
+    )
+    failed = doctor_failed(checks)
+    if args.json:
+        _print_json(
+            {
+                "root": str(Path(args.root).resolve()),
+                "ok": not failed,
+                "checks": [check.to_dict() for check in checks],
+            }
+        )
+    else:
+        for check in checks:
+            print(f"{status_label(check)} {check.name}: {check.detail}")
+        if failed:
+            print("doctor: required checks failed", file=sys.stderr)
+    return 1 if failed else 0
+
+
+def _plan_counts(plan) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in plan:
+        counts[item.reason] = counts.get(item.reason, 0) + 1
+    return counts
+
+
+def _cmd_ingest(args: argparse.Namespace) -> int:
+    hopper = Path(args.hopper)
+    manifest = (
+        Path(args.manifest) if args.manifest else default_manifest_path(hopper)
+    )
+    entries = list_remote(args.remote)
+
+    if args.ingest_command == "plan":
+        plan = plan_batch(
+            entries,
+            hopper,
+            args.batch_size,
+            verified=read_hopper_manifest(manifest),
+        )
+        counts = _plan_counts(plan)
+        if args.json:
+            _print_json(
+                {
+                    "remote": args.remote,
+                    "hopper": str(hopper),
+                    "manifest": str(manifest),
+                    "batch_size": args.batch_size,
+                    "counts": counts,
+                    "items": [
+                        {
+                            "path": item.remote_path,
+                            "size": item.size,
+                            "reason": item.reason,
+                        }
+                        for item in plan
+                    ],
+                }
+            )
+            return 0
+        print(
+            f"ingest plan remote={args.remote} total={len(entries)} "
+            f"new={counts.get('new', 0)} manifest={manifest} "
+            + " ".join(f"{key}={value}" for key, value in sorted(counts.items()))
+        )
+        for item in plan:
+            if item.reason not in {"skip_excluded", "deferred_batch_full"}:
+                print(f"  {item.reason} {item.remote_path} ({item.size} bytes)")
+        return 0
+
+    if args.batches < 0:
+        raise ValueError("--batches must be 0 or more")
+    execute = bool(args.execute)
+    batch_reports: list[dict[str, object]] = []
+    downloaded: list[str] = []
+    processed = 0
+    limit = args.batches
+    while limit == 0 or processed < limit:
+        plan = plan_batch(
+            entries,
+            hopper,
+            args.batch_size,
+            verified=read_hopper_manifest(manifest),
+        )
+        counts = _plan_counts(plan)
+        new_items = [item for item in plan if item.reason == "new"]
+        if execute:
+            results = execute_batch(
+                args.remote,
+                plan,
+                hopper,
+                dry_run=False,
+                manifest_path=manifest,
+            )
+            batch_downloaded = [path for path, ok in results if ok]
+            downloaded.extend(batch_downloaded)
+        else:
+            batch_downloaded = []
+        batch_reports.append(
+            {
+                "counts": counts,
+                "new": [item.remote_path for item in new_items],
+                "downloaded": batch_downloaded,
+            }
+        )
+        processed += 1
+        if not new_items or not execute:
+            break
+
+    dry_run = not execute
+    if args.json:
+        _print_json(
+            {
+                "remote": args.remote,
+                "hopper": str(hopper),
+                "manifest": str(manifest),
+                "batch_size": args.batch_size,
+                "dry_run": dry_run,
+                "batches_run": len(batch_reports),
+                "downloaded": downloaded,
+                "batch_reports": batch_reports,
+            }
+        )
+        return 0
+    print(
+        f"ingest pull remote={args.remote} hopper={hopper} "
+        f"manifest={manifest} batches={len(batch_reports)}"
+    )
+    for index, report in enumerate(batch_reports, start=1):
+        counts = report["counts"]
+        print(
+            f"  batch {index}: new={counts.get('new', 0)} "
+            f"rejected={counts.get('reject_unsafe_path', 0) + counts.get('reject_path_conflict', 0)} "
+            f"needs_verify={counts.get('needs_verify', 0)}"
+        )
+    if dry_run:
+        print("dry-run: no files downloaded (pass --execute to download)")
+    else:
+        print(f"downloaded={len(downloaded)} verified_manifest={manifest}")
+    return 0
+
+
+def _cmd_catalog(args: argparse.Namespace) -> int:
+    catalog = build_catalog(args.root)
+    if args.dry_run:
+        if args.json:
+            data = catalog.to_dict()
+            data["dry_run"] = True
+            _print_json(data)
+        else:
+            print(
+                f"catalog repos={len(catalog.repos)} "
+                f"unassigned={len(catalog.unassigned_files)} "
+                "dry-run: no files written"
+            )
+        return 0
+    written = write_catalog(catalog, args.out)
+    if args.json:
+        data = catalog.to_dict()
+        data["dry_run"] = False
+        data["out"] = str(args.out)
+        data["files"] = [str(path) for path in written]
+        _print_json(data)
+    else:
+        print(
+            f"catalog repos={len(catalog.repos)} "
+            f"unassigned={len(catalog.unassigned_files)} "
+            f"out={args.out} files={len(written)}"
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    result = 0
     try:
         if args.command == "index":
             _cmd_index(args)
@@ -508,9 +767,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             _cmd_modules(args)
         elif args.command == "route":
             _cmd_route(args)
+        elif args.command == "doctor":
+            result = _cmd_doctor(args)
+        elif args.command == "ingest":
+            result = _cmd_ingest(args)
+        elif args.command == "catalog":
+            result = _cmd_catalog(args)
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
-    return 0
+    return result
 
 
 if __name__ == "__main__":

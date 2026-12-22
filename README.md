@@ -1,6 +1,6 @@
 # code-sorter
 
-Local Python code ingestion, gate routing, ledger tracking, an AST unit/ref index, duplicate search, dependency-closure module planning/extraction, and one command line for all of it.
+Local Python code ingestion, gate routing, ledger tracking, an AST unit/ref index, duplicate search, dependency-closure module planning/extraction, guarded rclone downloads, and source attribution, with one command line for all of it.
 
 Requires Python 3.10+ and uses the standard library only.
 
@@ -9,8 +9,10 @@ Requires Python 3.10+ and uses the standard library only.
 - **Phase 1 is implemented:** Python AST unit extraction (`sorter.units`) and SQLite index build/update/status/search/outline (`sorter.index`).
 - **Phase 2 is implemented:** normalized duplicate and near-duplicate search over indexed units (`sorter.similar`).
 - **Phase 3 is implemented:** dependency closure and dry-run module extraction (`sorter.modules`).
-- **Unified CLI is implemented:** `python3 -m sorter` covers index, search, dupes, outline, modules, and gate routing (`sorter.cli`).
-- Gate routing, ledger tracking, and the rclone ingestor are already in place.
+- **Offline safety phase is implemented:** preflight checks (`sorter.doctor`), portable path checks (`sorter.safe_paths`), hash-verified batch downloads (`sorter.ingestor`, `sorter.hopper`), and local source catalog/attribution (`sorter.catalog`).
+- **Unified CLI is implemented:** `python3 -m sorter` covers index, search, dupes, outline, modules, gate routing, doctor, ingest, and catalog (`sorter.cli`).
+- Gate routing, ledger tracking, and the guarded rclone ingestor are in place.
+- **Not implemented yet:** remote Drive writes, approve/apply commands, and remote rollback. The contract for that phase is in `docs/PIPELINE.md`.
 
 ## Quick Start
 
@@ -18,6 +20,7 @@ No install step is needed beyond Python 3.10+. Run these from the repository roo
 
 ```bash
 PYTHONPATH=. python3 -m sorter --help
+PYTHONPATH=. python3 -m sorter doctor --root .
 PYTHONPATH=. python3 -m sorter index build --root . --db sorter_index.db
 PYTHONPATH=. python3 -m sorter index status --db sorter_index.db
 PYTHONPATH=. python3 -m sorter search run_ring --db sorter_index.db
@@ -30,6 +33,9 @@ PYTHONPATH=. python3 -m unittest discover -s tests -q
 - `sorter_index.db` is a local index file and is ignored by git.
 - `modules extract` writes only where you point `--out`. Use `--dry-run` first.
 - `route --dry-run` reads an existing ledger but creates no files.
+- `ingest pull` is a dry-run unless you pass `--execute`. The hopper manifest and hopper data are ignored by git.
+- `catalog build` writes only under `--out`. Use `--dry-run` first.
+- For the Windows 10 handoff steps, read `docs/WINDOWS_HANDOFF.md`.
 
 ## Current Capabilities
 
@@ -42,6 +48,11 @@ PYTHONPATH=. python3 -m unittest discover -s tests -q
 - **Duplicate Search (`sorter.similar`):** Reads an index and finds normalized duplicate groups plus near-duplicate groups. Near-duplicates share at least one 5-token shingle and are scored with `difflib.SequenceMatcher` over normalized tokens.
 - **Module Planner/Extractor (`sorter.modules`):** Builds a frozen dependency plan from one duplicate group or one unit and writes exact source slices plus `module.json` with `"enabled": false`. It never edits original files.
 - **Gate Router CLI (`sorter.cli route`):** Runs files through `route_file()` and records results in the ledger unless `--dry-run` is given. It never moves or deletes files.
+- **Preflight (`sorter.doctor`):** Checks Python 3.10+, SQLite FTS5, filesystem text handling, writable work directory, free disk space, rclone on PATH (optional or required), and Windows long-path status.
+- **Safe Paths (`sorter.safe_paths`):** Rejects absolute paths, traversal, backslashes, control characters, Windows-invalid characters, Windows reserved names, trailing spaces or dots, long components, and relative paths over 240 UTF-16 code units. Detects case-only, Unicode-normalization, and file-vs-folder conflicts. Blocks symlink escape from the hopper.
+- **Guarded Ingest (`sorter.ingestor`, `sorter.hopper`):** Plans batches of 25 new files by default, rejects unsafe or conflicting paths, downloads to a temporary file, checks size, renames atomically without overwrite, and appends SHA-256 records to a JSONL manifest with fsync. UTF-8 is used explicitly for rclone output.
+- **Source Catalog (`sorter.catalog`):** Scans a local hopper for repository markers, `.git` origins, README clone URLs, manifests, and license files. Writes `catalog.json` and `ATTRIBUTION.md` under `--out`. This is a heuristic inventory, not legal advice.
+- **Not implemented yet:** Remote writes, overwrite, move, delete, plan approval, apply, independent verify, and remote rollback. `ingest pull` only copies new files from a remote into a local hopper.
 
 ## Unified CLI
 
@@ -51,7 +62,7 @@ Run from the repository root:
 PYTHONPATH=. python3 -m sorter --help
 ```
 
-The default index path is `sorter_index.db` in the current directory. Every command accepts `--db PATH`.
+The default index path is `sorter_index.db` in the current directory. The index, search, dupes, outline, and modules commands accept `--db PATH`.
 
 ```text
 python3 -m sorter index build  --root DIR [--db PATH] [--exclude-dir NAME] [--json]
@@ -65,6 +76,10 @@ python3 -m sorter modules plan --unit UNIT --db PATH [--json]
 python3 -m sorter modules extract GROUP --db PATH --out DIR [--dry-run] [--min-score 0.70] [--json]
 python3 -m sorter modules extract --unit UNIT --db PATH --out DIR [--dry-run] [--json]
 python3 -m sorter route PATH... [--root DIR] [--manifests DIR] [--dry-run] [--json]
+python3 -m sorter doctor [--root DIR] [--require-rclone] [--min-free-mb N] [--json]
+python3 -m sorter ingest plan --remote REMOTE --hopper DIR [--manifest FILE] [--batch-size N] [--json]
+python3 -m sorter ingest pull --remote REMOTE --hopper DIR [--manifest FILE] [--batch-size N] [--batches N] [--execute] [--json]
+python3 -m sorter catalog build --root DIR --out DIR [--dry-run] [--json]
 ```
 
 The older module entrypoints still work: `python3 -m sorter.index` and `python3 -m sorter.similar`.
@@ -172,13 +187,38 @@ PYTHONPATH=. python3 -m sorter modules extract 1 --db sorter_index.db --out /tmp
 
 - `sorter.gates.route_file(sha256, source_path, text, ledger, manifests)` runs Gates 1-3. Gate functions do not write to the ledger; callers call `ledger.record(...)` with the returned `GateResult`.
 - `sorter.ledger.Ledger(root)` uses SQLite WAL at `sorter_ledger.db` and appends fsynced events to `sorter_events.jsonl`. Entries are keyed by SHA-256.
-- `sorter.ingestor` wraps `rclone lsjson` and `rclone copyto`, applies exclusion patterns, plans batches of 25 new files, and defaults to dry-run execution.
+- `sorter.ingestor` wraps `rclone lsjson` and `rclone copyto`, applies exclusion patterns, plans batches of 25 new files, and defaults to dry-run execution. The CLI adds strict manifest checks, path checks, size checks, no-overwrite behavior, and SHA-256 records. See the next section.
 - `manifests/molt-engines.json` is a starter manifest. Its symbol and import lists are illustrative seeds and should be tuned before live routing.
 - `route` loads every `*.json` manifest in `--manifests` (default `manifests`), expands files/folders (skipping excluded dirs and symlinks), runs `route_file()`, and records each result in the ledger at `--root` (default `.`). `--dry-run` reads an existing ledger if present but writes nothing and creates no files. The command never moves or deletes files.
+
+## Preflight, Verified Ingest, and Source Catalog
+
+```bash
+PYTHONPATH=. python3 -m sorter doctor --root . --json
+PYTHONPATH=. python3 -m sorter ingest plan --remote "gdrive:path/to/folder" --hopper data/hopper --json
+PYTHONPATH=. python3 -m sorter ingest pull --remote "gdrive:path/to/folder" --hopper data/hopper --batch-size 5
+PYTHONPATH=. python3 -m sorter ingest pull --remote "gdrive:path/to/folder" --hopper data/hopper --batch-size 5 --batches 1 --execute
+PYTHONPATH=. python3 -m sorter catalog build --root data/hopper --out data/catalog-001 --dry-run
+PYTHONPATH=. python3 -m sorter catalog build --root data/hopper --out data/catalog-001
+```
+
+- `doctor` checks Python, SQLite FTS5, filesystem text handling, a writable work directory, free disk space, rclone availability, and Windows long-path status. Missing rclone is a warning unless `--require-rclone` is given.
+- The hopper manifest is `data/hopper.hopper.jsonl` by default, beside the hopper. Every completed download gets one JSONL record with remote name, relative path, size, and SHA-256.
+- `ingest plan` is read-only. It reports `new`, `skip_excluded`, `skip_existing`, `needs_verify`, `reject_unsafe_path`, `reject_path_conflict`, and `deferred_batch_full` items.
+- `ingest pull` is a dry-run unless `--execute` is given. `--batch-size` sets files per batch. `--batches` defaults to 1; 0 means repeat until no new files remain.
+- An existing local file is trusted only when its manifest record matches the current size and SHA-256. Otherwise it is marked `needs_verify` and is not overwritten.
+- Each download goes to a temporary file in the destination folder. The size must match the planned size. The file is renamed into place only after the check, and an existing destination is never overwritten.
+- `reject_unsafe_path` covers Windows-invalid names, reserved names, traversal, long paths, and other portable-path failures. `reject_path_conflict` covers case-only, Unicode-normalization, and file-vs-folder collisions.
+- `catalog build` detects repositories by `.git`, common project manifests, or README clone URLs. It records origins, detected license files or manifest license fields, file counts, and unassigned files. It rejects a non-empty `--out` directory and never changes the hopper.
+- Remote writes, remote delete, remote move, overwrite, approval, apply, and rollback are not implemented. Read `docs/PIPELINE.md` for the contract for that phase, and `docs/WINDOWS_HANDOFF.md` for the Windows 10 test steps.
 
 ## Python API
 
 ```python
+from sorter.catalog import build_catalog, write_catalog
+from sorter.doctor import run_doctor
+from sorter.hopper import read_hopper_manifest, verify_local_record
+from sorter.ingestor import execute_batch, list_remote, plan_batch
 from sorter.index import (
     build_index,
     update_index,
@@ -214,6 +254,11 @@ written = extract_module(plan, "/tmp/module-1")
 - `plan_module(db_path, group_id=..., unit_id=..., min_score=0.70)` returns a `ModulePlan`. `extract_module(plan, out_dir, dry_run=False)` returns the written paths and refuses a non-empty output directory. `format_plan(plan)` returns compact text.
 - `min_score` must be between `0.0` and `1.0` (not NaN), and `search` limits must be at least 1.
 - `module.json` is deterministic for the same index and seed. `enabled` is always `false`; originals are never touched.
+- `run_doctor(root, require_rclone=False, min_free_mb=50)` returns `DoctorCheck` results. `doctor_failed(checks)` is true when a required check fails.
+- `validate_remote_path(path)` returns a list of portable-path problems. `safe_hopper_path(hopper_dir, remote_path)` returns a contained destination path or raises `UnsafePathError`.
+- `list_remote(remote)` returns `RemoteEntry` objects. `plan_batch(entries, hopper_dir, batch_size=25, verified=...)` returns plan items. `execute_batch(remote, plan, hopper_dir, dry_run=True, runner=..., manifest_path=...)` returns `(path, downloaded)` pairs.
+- `read_hopper_manifest(path)` returns records keyed by remote path. `verify_local_record(hopper_dir, record)` checks size and SHA-256.
+- `build_catalog(root)` returns a `SourceCatalog`. `write_catalog(catalog, out_dir, dry_run=False)` returns the written paths.
 
 ## Tests
 
@@ -223,21 +268,23 @@ Run the full suite from the repository root:
 PYTHONPATH=. python3 -m unittest discover -s tests -v
 ```
 
-The suite has 97 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, and the unified CLI including dry-run route behavior.
+The suite has 134 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, the unified CLI including dry-run route behavior, preflight checks, portable path and collision rules, symlink escapes, hopper manifest verification, download size checks, no-overwrite behavior, batch ingest, case-insensitive secret exclusions, source catalog and attribution, and license text detection.
 
 ## Privacy and Public Repo Safety
 
 - Agents and models must follow `AGENTS.md` (mirrored in `CLAUDE.md` and `GEMINI.md`).
 - Tracked files must not contain secrets, tokens, emails, or real device paths. Use placeholders such as `/path/to/sample` in tests and examples.
-- Do not commit `.env` files, keys, `sorter_staging_*.zip`, `staging/FULL_BLEAKDEV_HARVEST.py`, harvest dumps, `sorter_index.db`, `sorter_ledger.db`, or `sorter_events.jsonl`. `.gitignore` covers the common names, but check `git status` before every push.
+- Do not commit `.env` files, keys, `sorter_staging_*.zip`, `staging/FULL_BLEAKDEV_HARVEST.py`, harvest dumps, `sorter_index.db`, `sorter_ledger.db`, `sorter_events.jsonl`, hopper data, hopper manifests, or catalog output. `.gitignore` covers the common names, but check `git status` before every push.
 - Legacy scripts in `staging/` use placeholder paths. They are reference files only. They are not imported by the package and are not covered by the package safety guarantees. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.
 - Device-specific paths and local project names from earlier commits were replaced with placeholders across the repository history on 2026-12-22. The clean history was then published as a new public repository on 2026-12-22. Old clones keep the old history; clone fresh from this repository for a clean copy.
 - This repository is public and contains only the clean history. Never push old local history, secrets, tokens, emails, or real device paths. Secret scanning push protection is enabled; keep it enabled.
-- The package never deletes or edits source files. `modules extract` writes only under `--out`, and `route --dry-run` writes nothing.
+- The package never deletes or edits source files. `modules extract` writes only under `--out`, `catalog build` writes only under `--out`, and `route --dry-run` writes nothing. `ingest pull` copies only new files from remote into a local hopper and never overwrites; remote writes are not implemented.
+- Downloaded files are untrusted. Never run scripts or programs from the hopper. Keep hopper data unencrypted only if the disk is trusted; `.gitignore` excludes hopper data and manifests from git.
 
 ## Repository Layout
 
-- `sorter/`: maintained package code (`units.py`, `index.py`, `similar.py`, `modules.py`, `cli.py`, `gates.py`, `ledger.py`, `ingestor.py`).
+- `sorter/`: maintained package code (`units.py`, `index.py`, `similar.py`, `modules.py`, `cli.py`, `gates.py`, `ledger.py`, `ingestor.py`, `hopper.py`, `safe_paths.py`, `doctor.py`, `catalog.py`).
+- `docs/`: `WINDOWS_HANDOFF.md` (Windows 10 test steps and clean-copy rules) and `PIPELINE.md` (safe apply/verify/rollback contract for the next phase).
 - `manifests/`: starter slot manifests.
 - `tests/`: `unittest` suite.
 - `staging/`: legacy Android scripts kept for reference, with placeholder paths. They are not imported by the package and are not covered by the package safety guarantees. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.
