@@ -12,6 +12,25 @@ Requires Python 3.10+ and uses the standard library only.
 - **Unified CLI is implemented:** `python3 -m sorter` covers index, search, dupes, outline, modules, and gate routing (`sorter.cli`).
 - Gate routing, ledger tracking, and the rclone ingestor are already in place.
 
+## Quick Start
+
+No install step is needed beyond Python 3.10+. Run these from the repository root:
+
+```bash
+PYTHONPATH=. python3 -m sorter --help
+PYTHONPATH=. python3 -m sorter index build --root . --db sorter_index.db
+PYTHONPATH=. python3 -m sorter index status --db sorter_index.db
+PYTHONPATH=. python3 -m sorter search run_ring --db sorter_index.db
+PYTHONPATH=. python3 -m sorter outline sorter/similar.py --db sorter_index.db
+PYTHONPATH=. python3 -m sorter dupes --db sorter_index.db --min-score 0.95
+PYTHONPATH=. python3 -m sorter modules plan 1 --db sorter_index.db
+PYTHONPATH=. python3 -m unittest discover -s tests -q
+```
+
+- `sorter_index.db` is a local index file and is ignored by git.
+- `modules extract` writes only where you point `--out`. Use `--dry-run` first.
+- `route --dry-run` reads an existing ledger but creates no files.
+
 ## Current Capabilities
 
 - **Gate 1 (Dedup & Lineage):** Checks SHA-256 hashes against the ledger before classification. A file with the same name and a different hash still passes to Gate 2.
@@ -206,9 +225,17 @@ PYTHONPATH=. python3 -m unittest discover -s tests -v
 
 The suite has 97 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, and the unified CLI including dry-run route behavior.
 
+## Privacy and Public Repo Safety
+
+- Tracked files must not contain secrets, tokens, emails, or real device paths. Use placeholders such as `/path/to/sample` in tests and examples.
+- Do not commit `.env` files, keys, `sorter_staging_*.zip`, `staging/FULL_BLEAKDEV_HARVEST.py`, harvest dumps, `sorter_index.db`, `sorter_ledger.db`, or `sorter_events.jsonl`. `.gitignore` covers the common names, but check `git status` before every push.
+- Legacy scripts in `staging/` use placeholder paths. They are reference files only. They are not imported by the package and are not covered by the package safety guarantees. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.
+- Device-specific paths and local project names from earlier commits were replaced with placeholders across the repository history on 2026-12-22. Old clones keep the old history; re-clone or fetch the rewritten `main` for a clean copy.
+- The package never deletes or edits source files. `modules extract` writes only under `--out`, and `route --dry-run` writes nothing.
+
 ## Repository Layout
 
 - `sorter/`: maintained package code (`units.py`, `index.py`, `similar.py`, `modules.py`, `cli.py`, `gates.py`, `ledger.py`, `ingestor.py`).
 - `manifests/`: starter slot manifests.
 - `tests/`: `unittest` suite.
-- `staging/`: legacy Android scripts kept for reference. They are not imported by the package and are not covered by the package safety guarantees. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.
+- `staging/`: legacy Android scripts kept for reference, with placeholder paths. They are not imported by the package and are not covered by the package safety guarantees. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.

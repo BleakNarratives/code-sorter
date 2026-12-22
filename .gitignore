@@ -3,3 +3,14 @@ __pycache__/
 *_v[0-9]*.*
 sorter_index.db
 sorter_index.db-*
+
+# Local/private artifacts: never commit these.
+.env
+.env.*
+*.pem
+*.key
+sorter_ledger.db
+sorter_ledger.db-*
+sorter_events.jsonl
+sorter_staging_*.zip
+staging/FULL_BLEAKDEV_HARVEST.py
