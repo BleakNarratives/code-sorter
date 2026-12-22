@@ -19,7 +19,7 @@ Give `code-sorter` one small, auditable place that talks to Google Drive. The wr
 
 ## Wrapper shape (next phase)
 
-One module: `sorter/drive.py`. It wraps the `rclone` binary already configured by the user. It uses argument lists, never a shell, with UTF-8 JSON output.
+One module: `sorter/drive.py`. It wraps one storage backend behind a small interface. rclone was the proposed backend. The backend is now TBD because rclone auth is changing. The adapter uses argument lists, never a shell, with UTF-8 JSON output where the backend supports it.
 
 The wrapper is thin on purpose:
 
@@ -30,13 +30,15 @@ The wrapper is thin on purpose:
 
 ### Allowed operations
 
-| Method | rclone call | Effect | Phase |
+| Method | Current rclone form | Effect | Phase |
 | :--- | :--- | :--- | :--- |
 | `list(remote_root)` | `rclone lsjson --recursive` | Read listing | Move the existing `list_remote` call behind it |
 | `download_to_temp(remote_path, temp_path)` | `rclone copyto` | Local temp file only | Move the existing call behind it |
 | `hash(remote_path)` | `rclone hashsum SHA-256` | Read hash | Next phase, verify only |
 | `copy_to_new(source, target)` | `rclone copyto --immutable` after a target-absent check | New remote path only | Next phase, approved additive copy |
 | `delete_output(target)` | `rclone deletefile` | Delete one journaled output | Last phase, rollback only |
+
+The table shows the rclone form used by `sorter.ingestor` today. If the backend changes, the method names and rules stay the same and only the adapter changes.
 
 Rules the wrapper enforces on every call:
 
@@ -48,7 +50,7 @@ Rules the wrapper enforces on every call:
 
 ### Not in the wrapper
 
-- No Google API client library and no OAuth code. `rclone config` holds the login.
+- No Google API client library and no OAuth code. The storage backend holds the login (for example `rclone config`).
 - No move, overwrite, rename, or trash of originals.
 - No archive unpacking, no code execution, no content decisions.
 - No Galli clipboard or gate logic.
@@ -70,6 +72,15 @@ data/
     verify.json
     rollback.json
 ```
+
+## Loop guard
+
+A job can read a Drive path that contains the folder it writes to. Without a guard, the next job sees its own output as new input and copies it again. These rules stop that loop. They apply to any storage backend.
+
+- Discovery always skips `_code-sorter/**` at any depth, even when `--remote` is the Drive root or an ancestor of the write area. Use the same any-depth matching as `.git/**` and `node_modules/**`.
+- The wrapper refuses any source path inside `_code-sorter/`. That area is output only, never input.
+- Keep the hopper, the repo, and job data on a local disk. Never place them inside a Drive mount or a folder synced with Drive. Never run `rclone sync`, `rclone bisync`, or a similar sync tool on them.
+- Take one source listing, freeze it in the plan, and do not rediscover files during apply. Re-running the same approved plan refuses existing targets, so it adds nothing.
 
 ## Constraints found in the current Drive
 
@@ -94,7 +105,8 @@ A read-only check on 2026-12-22 found no `code-sorter`, `galli`, or `hopper` fol
 
 ## Open choices before the wrapper is built
 
-1. Job target name: `_code-sorter` is the proposed write area. Confirm the name before any folder is created.
-2. Should shortcuts be refused (proposed) or copied as shortcut files?
-3. Export formats for Google-native files, or keep them skipped.
-4. First live test folder: use a small folder with plain binary files only.
+1. Storage backend: rclone was the proposed choice. rclone auth is changing, so the backend is TBD. Pick it before building `sorter/drive.py`.
+2. Job target name: `_code-sorter` is the proposed write area. Confirm the name before any folder is created.
+3. Should shortcuts be refused (proposed) or copied as shortcut files?
+4. Export formats for Google-native files, or keep them skipped.
+5. First live test folder: use a small folder with plain binary files only.
