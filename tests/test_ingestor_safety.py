@@ -15,6 +15,8 @@ from sorter.ingestor import (
     default_runner,
     execute_batch,
     is_excluded,
+    is_in_write_area,
+    list_remote,
     plan_batch,
 )
 
@@ -35,6 +37,44 @@ class IngestorSafetyTest(unittest.TestCase):
         self.assertFalse(is_excluded("repo/.github/workflows/ci.yml"))
         self.assertFalse(is_excluded("repo/.gitignore"))
         self.assertFalse(is_excluded("src/git/config.py"))
+
+    def test_write_area_sources_are_refused(self) -> None:
+        self.assertTrue(is_excluded("_code-sorter/job/out.py"))
+        self.assertTrue(is_excluded("repo/_code-sorter/job/out.py"))
+        self.assertTrue(is_excluded("repo/_CODE-SORTER/out.py"))
+        self.assertFalse(is_excluded("src/_code-sorter_tools/out.py"))
+        self.assertTrue(is_in_write_area("_code-sorter/job/out.py"))
+        self.assertTrue(is_in_write_area("repo/nested/_code-sorter/out.py"))
+        self.assertTrue(is_in_write_area("gdrive:_code-sorter/job"))
+        self.assertFalse(is_in_write_area("gdrive:src/_code-sorter_tools/out.py"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hopper = Path(tmp) / "hopper"
+            entries = [
+                RemoteEntry("_code-sorter/job/out.py", 10),
+                RemoteEntry("repo/_code-sorter/job/out.py", 10),
+                RemoteEntry("keep.py", 5),
+            ]
+            plan = plan_batch(entries, hopper, verified={})
+            reasons = {item.remote_path: item.reason for item in plan}
+            self.assertEqual(reasons["_code-sorter/job/out.py"], "reject_write_area")
+            self.assertEqual(reasons["repo/_code-sorter/job/out.py"], "reject_write_area")
+            self.assertEqual(reasons["keep.py"], "new")
+
+            def fail_runner(cmd: list[str]) -> str:
+                raise AssertionError("runner should not be called")
+
+            with self.assertRaises(IngestError):
+                list_remote("gdrive:_code-sorter/job", runner=fail_runner)
+            with self.assertRaises(IngestError):
+                execute_batch(
+                    "gdrive:root",
+                    [IngestPlanItem("_code-sorter/job/out.py", 10, "new")],
+                    hopper,
+                    dry_run=False,
+                    runner=fail_runner,
+                )
+            self.assertFalse((hopper / "_code-sorter").exists())
 
     def test_default_runner_turns_rclone_error_into_ingest_error(self) -> None:
         error = subprocess.CalledProcessError(1, ["rclone"], stderr="remote failed")

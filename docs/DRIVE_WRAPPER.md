@@ -1,6 +1,6 @@
 # Thin Google Drive Wrapper Design
 
-Status: design only. No wrapper module, Drive folder, or remote write exists yet.
+Status: design only for the Drive wrapper. No wrapper module, Drive folder, or remote write exists yet. The ingest loop guard is implemented in `sorter.ingestor`.
 
 ## Goal
 
@@ -77,8 +77,8 @@ data/
 
 A job can read a Drive path that contains the folder it writes to. Without a guard, the next job sees its own output as new input and copies it again. These rules stop that loop. They apply to any storage backend.
 
-- Discovery always skips `_code-sorter/**` at any depth, even when `--remote` is the Drive root or an ancestor of the write area. Use the same any-depth matching as `.git/**` and `node_modules/**`.
-- The wrapper refuses any source path inside `_code-sorter/`. That area is output only, never input.
+- Discovery always skips `_code-sorter/**` at any depth, even when `--remote` is the Drive root or an ancestor of the write area. Use the same any-depth matching as `.git/**` and `node_modules/**`. Implemented: `_code-sorter/**` is in `DEFAULT_EXCLUDE_PATTERNS` in `sorter/ingestor.py`.
+- The wrapper refuses any source path inside `_code-sorter/`. That area is output only, never input. Implemented: `plan_batch` marks such paths `reject_write_area`, and `list_remote` and `execute_batch` refuse a source root or item inside the write area.
 - Keep the hopper, the repo, and job data on a local disk. Never place them inside a Drive mount or a folder synced with Drive. Never run `rclone sync`, `rclone bisync`, or a similar sync tool on them.
 - Take one source listing, freeze it in the plan, and do not rediscover files during apply. Re-running the same approved plan refuses existing targets, so it adds nothing.
 

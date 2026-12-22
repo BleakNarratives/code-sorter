@@ -30,8 +30,10 @@ from sorter.safe_paths import (
 )
 
 DEFAULT_BATCH_SIZE = 25
+WRITE_AREA_DIR = "_code-sorter"
 
 DEFAULT_EXCLUDE_PATTERNS = (
+    "_code-sorter/**",
     ".git/**",
     "node_modules/**",
     "__pycache__/**",
@@ -83,6 +85,10 @@ def default_runner(cmd: list[str]) -> str:
 
 
 def list_remote(remote: str, runner: RunnerType = default_runner) -> list[RemoteEntry]:
+    if is_in_write_area(remote):
+        raise IngestError(
+            f"refusing to use the {WRITE_AREA_DIR!r} write area as a source: {remote!r}"
+        )
     raw = runner(["rclone", "lsjson", "--recursive", remote])
     entries: list[RemoteEntry] = []
     for item in json.loads(raw):
@@ -105,6 +111,16 @@ def _matches_excluded_dir(folded_path: str, dir_glob: str) -> bool:
             for index in range(len(directories))
         )
     return any(fnmatch.fnmatchcase(name, dir_glob) for name in directories)
+
+
+def is_in_write_area(path: str) -> bool:
+    """Return True when a remote path or remote root is inside ``_code-sorter``."""
+    folded = path.replace("\\", "/").casefold()
+    if ":" in folded:
+        folded = folded.split(":", 1)[1]
+    return WRITE_AREA_DIR.casefold() in [
+        part for part in folded.split("/") if part
+    ]
 
 
 def is_excluded(path: str, patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS) -> bool:
@@ -174,7 +190,9 @@ def plan_batch(
     candidate_paths = [
         entry.path
         for entry in entries
-        if not entry.is_dir and not is_excluded(entry.path, patterns)
+        if not entry.is_dir
+        and not is_in_write_area(entry.path)
+        and not is_excluded(entry.path, patterns)
     ]
     conflicts = conflicting_paths(candidate_paths)
 
@@ -182,6 +200,11 @@ def plan_batch(
     taken = 0
     for entry in sorted(entries, key=lambda e: e.path):
         if entry.is_dir:
+            continue
+        if is_in_write_area(entry.path):
+            plan.append(
+                IngestPlanItem(entry.path, entry.size, "reject_write_area")
+            )
             continue
         if is_excluded(entry.path, patterns):
             plan.append(IngestPlanItem(entry.path, entry.size, "skip_excluded"))
@@ -227,10 +250,19 @@ def execute_batch(
     With ``manifest_path``, the verified SHA-256 is appended after the rename.
     The function refuses to overwrite an existing destination.
     """
+    if is_in_write_area(remote):
+        raise IngestError(
+            f"refusing to use the {WRITE_AREA_DIR!r} write area as a source: {remote!r}"
+        )
     results: list[tuple[str, bool]] = []
     for item in plan:
         if item.reason != "new":
             continue
+        if is_in_write_area(item.remote_path):
+            raise IngestError(
+                f"refusing to read from the {WRITE_AREA_DIR!r} write area: "
+                f"{item.remote_path!r}"
+            )
         if dry_run:
             results.append((item.remote_path, False))
             continue

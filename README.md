@@ -204,12 +204,13 @@ PYTHONPATH=. python3 -m sorter catalog build --root data/hopper --out data/catal
 
 - `doctor` checks Python, SQLite FTS5, filesystem text handling, a writable work directory, free disk space, rclone availability, and Windows long-path status. Missing rclone is a warning unless `--require-rclone` is given.
 - The hopper manifest is `data/hopper.hopper.jsonl` by default, beside the hopper. Every completed download gets one JSONL record with remote name, relative path, size, and SHA-256.
-- `ingest plan` is read-only. It reports `new`, `skip_excluded`, `skip_existing`, `needs_verify`, `reject_unsafe_path`, `reject_path_conflict`, and `deferred_batch_full` items.
+- `ingest plan` is read-only. It reports `new`, `skip_excluded`, `skip_existing`, `needs_verify`, `reject_unsafe_path`, `reject_path_conflict`, `reject_write_area`, and `deferred_batch_full` items.
 - `ingest pull` is a dry-run unless `--execute` is given. `--batch-size` sets files per batch. `--batches` defaults to 1; 0 means repeat until no new files remain.
 - An existing local file is trusted only when its manifest record matches the current size and SHA-256. Otherwise it is marked `needs_verify` and is not overwritten.
 - Each download goes to a temporary file in the destination folder. The size must match the planned size. The file is renamed into place only after the check, and an existing destination is never overwritten.
 - `reject_unsafe_path` covers Windows-invalid names, reserved names, traversal, long paths, and other portable-path failures. `reject_path_conflict` covers case-only, Unicode-normalization, and file-vs-folder collisions.
 - Exclusion patterns match at any depth. For example, `repo/.git/config` and `repo/packages/app/node_modules/pkg/index.js` are skipped, not only top-level folders.
+- Loop guard: `_code-sorter/**` is in the default exclusion patterns and matches at any depth. `reject_write_area` refuses source paths inside the `_code-sorter/` write area. `list_remote` and `execute_batch` also refuse a source root or item inside that area.
 - `catalog build` detects repositories by `.git`, common project manifests, or README clone URLs. It records origins, detected license files or manifest license fields, file counts, and unassigned files. It rejects a non-empty `--out` directory and never changes the hopper.
 - Remote writes, remote delete, remote move, overwrite, approval, apply, and rollback are not implemented. Read `docs/PIPELINE.md` for the contract for that phase, and `docs/WINDOWS_HANDOFF.md` for the Windows 10 test steps.
 
@@ -269,7 +270,7 @@ Run the full suite from the repository root:
 PYTHONPATH=. python3 -m unittest discover -s tests -v
 ```
 
-The suite has 135 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, the unified CLI including dry-run route behavior, preflight checks, portable path and collision rules, symlink escapes, hopper manifest verification, download size checks, no-overwrite behavior, batch ingest, case-insensitive secret exclusions, source catalog and attribution, and license text detection.
+The suite has 136 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, the unified CLI including dry-run route behavior, preflight checks, portable path and collision rules, symlink escapes, hopper manifest verification, download size checks, no-overwrite behavior, batch ingest, case-insensitive secret exclusions, write-area refusal, source catalog and attribution, and license text detection.
 
 ## Privacy and Public Repo Safety
 

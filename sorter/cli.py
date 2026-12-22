@@ -710,7 +710,7 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
         counts = report["counts"]
         print(
             f"  batch {index}: new={counts.get('new', 0)} "
-            f"rejected={counts.get('reject_unsafe_path', 0) + counts.get('reject_path_conflict', 0)} "
+            f"rejected={counts.get('reject_unsafe_path', 0) + counts.get('reject_path_conflict', 0) + counts.get('reject_write_area', 0)} "
             f"needs_verify={counts.get('needs_verify', 0)}"
         )
     if dry_run:
