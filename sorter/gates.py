@@ -24,8 +24,8 @@ QUARANTINE_SYNTAX_BROKEN = "quarantine/syntax_broken"
 QUARANTINE_THIRD_PARTY = "quarantine/third_party"
 QUARANTINE_UNSLOTTED = "quarantine/unslotted"
 
-# Per OPENHANDS_CONTRACT.md's exclusion list -- defense in depth even though
-# rclone_filters.txt is supposed to keep these out of hopper/ in the first place.
+# Defense in depth, even though rclone filters are supposed to keep these
+# out of hopper/ in the first place.
 THIRD_PARTY_MARKERS = ("Adala/", "ScholarScout")
 
 TEXT_SUFFIXES = (".ts", ".tsx", ".sh", ".rs", ".md", ".json")

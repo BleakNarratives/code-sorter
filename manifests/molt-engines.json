@@ -1,5 +1,5 @@
 {
-  "_note": "STARTER manifest per OPENHANDS_CONTRACT.md deliverable 5. match_symbols/match_imports below are illustrative seeds based on molt-engines' known module names (engine/judge/fork/persona/prompt/runs/scoring/audit/crumbs/llm_api) -- tune against real symbol names before relying on this for live routing.",
+  "_note": "STARTER manifest. match_symbols/match_imports below are illustrative seeds based on molt-engines' known module names (engine/judge/fork/persona/prompt/runs/scoring/audit/crumbs/llm_api) -- tune against real symbol names before relying on this for live routing.",
   "target": "molt-engines",
   "slots": [
     {
