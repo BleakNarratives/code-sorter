@@ -231,6 +231,7 @@ The suite has 97 tests covering gates, ledger, ingestor origins, AST unit extrac
 - Do not commit `.env` files, keys, `sorter_staging_*.zip`, `staging/FULL_BLEAKDEV_HARVEST.py`, harvest dumps, `sorter_index.db`, `sorter_ledger.db`, or `sorter_events.jsonl`. `.gitignore` covers the common names, but check `git status` before every push.
 - Legacy scripts in `staging/` use placeholder paths. They are reference files only. They are not imported by the package and are not covered by the package safety guarantees. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.
 - Device-specific paths and local project names from earlier commits were replaced with placeholders across the repository history on 2026-12-22. Old clones keep the old history; re-clone or fetch the rewritten `main` for a clean copy.
+- This repository is private because GitHub can keep old commit objects reachable by URL after a history rewrite. Do not switch it back to public until GitHub Support purges the old objects or the repository is recreated from a clean clone. Private fetches need GitHub authentication.
 - The package never deletes or edits source files. `modules extract` writes only under `--out`, and `route --dry-run` writes nothing.
 
 ## Repository Layout
