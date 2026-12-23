@@ -2,7 +2,7 @@
 
 Local Python code ingestion, gate routing, ledger tracking, an AST unit/ref index, duplicate search, dependency-closure module planning/extraction, and one command line for all of it.
 
-Requires Python 3.10+ and uses the standard library only.
+Targets Python 3.14+ (standard library only for core indexing, gates, ledger, and extraction; `rclone` is only required for `sorter.ingestor`).
 
 ## Status
 
@@ -14,7 +14,7 @@ Requires Python 3.10+ and uses the standard library only.
 
 ## Quick Start
 
-No install step is needed beyond Python 3.10+. Run these from the repository root:
+No install step is needed beyond Python 3.14+. Run these from the repository root:
 
 ```bash
 PYTHONPATH=. python3 -m sorter --help
