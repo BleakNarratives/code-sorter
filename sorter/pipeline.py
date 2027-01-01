@@ -1023,7 +1023,7 @@ def _rollback_targets(
             if target not in owned:
                 owned.add(target)
                 targets.append(target)
-            if event_name in {"finished", "failed"}:
+            if event_name == "finished":
                 confirmed_owned.add(target)
     return targets
 
