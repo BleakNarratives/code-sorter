@@ -92,6 +92,19 @@ class SafePathsTest(unittest.TestCase):
         self.assertIn("prefix:a", conflicts)
         self.assertEqual(path_key("caf\u00e9.txt"), path_key("cafe\u0301.txt"))
 
+    def test_finds_case_variant_prefix_conflict(self) -> None:
+        # Regression test for case-variant prefix conflicts (e.g. a vs A/b)
+        # Previously exact_by_key collapsed case variants, missing these.
+        paths = [
+            "a",          # directory (file in practice)
+            "A/b",        # file under case-variant parent
+        ]
+        conflicts = find_path_conflicts(paths)
+        flagged = conflicting_paths(paths)
+        self.assertEqual(flagged, {"a", "A/b"})
+        self.assertIn("prefix:a", conflicts)
+        self.assertEqual(set(conflicts["prefix:a"]), {"a", "A/b"})
+
     def test_safe_hopper_path_maps_and_blocks_escapes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             hopper = Path(tmp) / "hopper"

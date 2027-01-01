@@ -85,8 +85,14 @@ class LocalFolderBackend:
         target.parent.mkdir(parents=True, exist_ok=True)
         created = False
         try:
-            with open(target, "xb") as dst:
-                created = True
+            # Use O_NOFOLLOW to avoid TOCTOU symlink race: open the target
+            # without following symlinks, then wrap the fd.
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(target, flags, 0o600)
+            created = True
+            with open(fd, "wb", closefd=True) as dst:
                 with open(source, "rb") as src:
                     while True:
                         chunk = src.read(COPY_CHUNK_SIZE)

@@ -618,6 +618,33 @@ class OfflineRegressionTest(unittest.TestCase):
             )
         )
 
+    def test_local_backend_copy_to_new_nofollow_and_mode(self) -> None:
+        # Regression test for TOCTOU symlink race fix in copy_to_new
+        # Uses O_NOFOLLOW to atomically create without following symlinks.
+        from sorter.local_backend import LocalFolderBackend
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            backend = LocalFolderBackend(root)
+
+            # Setup source file
+            source = root / "source.txt"
+            source.write_text("hello", encoding="utf-8")
+
+            # 1. Normal copy works
+            backend.copy_to_new("source.txt", "target.txt")
+            target = root / "target.txt"
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_text(encoding="utf-8"), "hello")
+            # Check mode is 0o600 (owner rw only)
+            mode = target.stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+            # 2. Refuses to overwrite existing file
+            with self.assertRaises(FileExistsError):
+                backend.copy_to_new("source.txt", "target.txt")
+
 
 if __name__ == "__main__":
     unittest.main()

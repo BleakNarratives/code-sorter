@@ -102,15 +102,21 @@ def find_path_conflicts(paths: Iterable[str]) -> dict[str, list[str]]:
         if len(group) > 1:
             conflicts[key] = group
 
-    exact_by_key = {path_key(path): path for path in unique}
+    # Map each normalized key to ALL original paths (not just one)
+    # so case-variant prefix conflicts (e.g. a/b vs A/b) are detected.
+    exact_by_key: dict[str, list[str]] = defaultdict(list)
+    for path in unique:
+        exact_by_key[path_key(path)].append(path)
+
     for path in unique:
         parts = path_key(path).split("/")
         for index in range(1, len(parts)):
             ancestor_key = "/".join(parts[:index])
-            ancestor_path = exact_by_key.get(ancestor_key)
-            if ancestor_path is not None and ancestor_path != path:
-                label = f"prefix:{ancestor_key}"
-                conflicts.setdefault(label, sorted({ancestor_path, path}))
+            ancestor_paths = exact_by_key.get(ancestor_key, [])
+            for ancestor_path in ancestor_paths:
+                if ancestor_path != path:
+                    label = f"prefix:{ancestor_key}"
+                    conflicts.setdefault(label, sorted({ancestor_path, path}))
 
     return {key: conflicts[key] for key in sorted(conflicts)}
 
