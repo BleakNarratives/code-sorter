@@ -698,11 +698,22 @@ def _plan_counts(plan) -> dict[str, int]:
     return counts
 
 
+def _validate_manifest_path(hopper: Path, manifest: Path) -> None:
+    """Refuse a manifest path that is the hopper or inside it."""
+    hopper_root = hopper.resolve()
+    manifest_path = manifest.resolve()
+    if manifest_path == hopper_root or hopper_root in manifest_path.parents:
+        raise ValueError(
+            f"manifest path must be outside the hopper directory: {manifest}"
+        )
+
+
 def _cmd_ingest(args: argparse.Namespace) -> int:
     hopper = Path(args.hopper)
     manifest = (
         Path(args.manifest) if args.manifest else default_manifest_path(hopper)
     )
+    _validate_manifest_path(hopper, manifest)
     entries = list_remote(args.remote)
 
     if args.ingest_command == "plan":
@@ -859,6 +870,7 @@ def _cmd_job(args: argparse.Namespace) -> int:
         manifest = (
             Path(args.manifest) if args.manifest else default_manifest_path(hopper)
         )
+        _validate_manifest_path(hopper, manifest)
         job_dir = (
             Path(args.job_dir)
             if args.job_dir

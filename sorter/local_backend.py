@@ -6,6 +6,7 @@ new targets use exclusive create so an existing file is never overwritten.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -26,6 +27,11 @@ class LocalFolderBackend:
         self.root = path.resolve()
         if not self.root.is_dir():
             raise NotADirectoryError(f"backend root is not a directory: {root}")
+
+    def fingerprint(self) -> str:
+        """Return a stable identity/root fingerprint for journal records."""
+        digest = hashlib.sha256(str(self.root).encode("utf-8")).hexdigest()
+        return f"local_folder:{digest}"
 
     def _path(self, relative: str) -> Path:
         try:

@@ -40,10 +40,54 @@ def sha256_file(path: str | Path, chunk_size: int = HASH_CHUNK_SIZE) -> str:
     return digest.hexdigest()
 
 
+def _is_complete_hopper_line(raw: bytes) -> bool:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    try:
+        record = HopperRecord(
+            remote=str(data["remote"]),
+            path=str(data["path"]),
+            size=int(data["size"]),
+            sha256=str(data["sha256"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+    return len(record.sha256) == 64
+
+
+def _repair_unterminated_tail(path: Path) -> None:
+    """Terminate a complete final line or truncate an ignored partial tail."""
+    if not path.is_file():
+        return
+    with open(path, "r+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            return
+        handle.seek(-1, os.SEEK_END)
+        if handle.read(1) == b"\n":
+            return
+        handle.seek(0)
+        data = handle.read()
+        last_newline = data.rfind(b"\n")
+        tail = data[last_newline + 1 :]
+        if _is_complete_hopper_line(tail):
+            handle.seek(0, os.SEEK_END)
+            handle.write(b"\n")
+        else:
+            handle.truncate(last_newline + 1 if last_newline >= 0 else 0)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def append_hopper_record(manifest_path: str | Path, record: HopperRecord) -> None:
-    """Append one verified record and fsync it before returning."""
+    """Repair an unterminated tail, then append one record and fsync it."""
     path = Path(manifest_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _repair_unterminated_tail(path)
     line = json.dumps(record.to_dict(), sort_keys=True, ensure_ascii=True)
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(line + "\n")

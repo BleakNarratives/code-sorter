@@ -21,6 +21,7 @@ code.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -57,6 +58,9 @@ REQUIRED_VERIFICATION_CHECKS = (
     "no_unexpected_outputs",
 )
 ROLLBACK_EVENTS = frozenset({"started", "finished", "failed"})
+ROLLBACK_RETIRE_EVENTS = frozenset(
+    {"refused", "rollback_removed", "rollback_skipped_missing"}
+)
 
 _HEX_DIGITS = frozenset("0123456789abcdef")
 
@@ -112,6 +116,27 @@ class StorageBackend(Protocol):
 
     def delete_output(self, target_path: str) -> None:
         """Delete one journaled output path."""
+
+
+def _is_exclusive_create_refusal(exc: BaseException) -> bool:
+    if isinstance(exc, FileExistsError):
+        return True
+    return isinstance(exc, OSError) and exc.errno == errno.EEXIST
+
+
+def backend_fingerprint(backend: StorageBackend) -> str:
+    """Return a stable backend identity/root fingerprint for journal records."""
+    method = getattr(backend, "fingerprint", None)
+    if callable(method):
+        value = method()
+        if not isinstance(value, str) or not value.strip():
+            raise PipelineError("backend fingerprint must be a non-empty string")
+        return value.strip()
+    root = getattr(backend, "root", None)
+    if root is not None:
+        digest = hashlib.sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()
+        return f"{type(backend).__name__}:{digest}"
+    return f"{type(backend).__module__}.{type(backend).__qualname__}"
 
 
 def canonical_json(data: object) -> str:
@@ -612,17 +637,63 @@ def check_approval(
         raise ApprovalError("approval does not include the required disk-space check")
 
 
+def _journal_line_is_valid(raw: bytes) -> bool:
+    try:
+        event = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(event, dict):
+        return False
+    return (
+        isinstance(event.get("event"), str)
+        and bool(event.get("event"))
+        and isinstance(event.get("plan_id"), str)
+        and bool(event.get("plan_id"))
+    )
+
+
+def _repair_unterminated_journal_tail(path: Path) -> None:
+    """Terminate a complete final event or truncate an ignored partial tail."""
+    if not path.is_file():
+        return
+    with open(path, "r+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            return
+        handle.seek(-1, os.SEEK_END)
+        if handle.read(1) == b"\n":
+            return
+        handle.seek(0)
+        data = handle.read()
+        last_newline = data.rfind(b"\n")
+        tail = data[last_newline + 1 :]
+        if _journal_line_is_valid(tail):
+            handle.seek(0, os.SEEK_END)
+            handle.write(b"\n")
+        else:
+            handle.truncate(last_newline + 1 if last_newline >= 0 else 0)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def append_journal_event(
-    journal_path: str | Path, event: Mapping[str, object]
+    journal_path: str | Path,
+    event: Mapping[str, object],
+    *,
+    backend_fingerprint: str | None = None,
 ) -> None:
-    """Append one journal event and fsync it before returning."""
+    """Repair an unterminated tail, then append one event and fsync it."""
     if not isinstance(event.get("event"), str) or not event.get("event"):
         raise PipelineError("journal event needs an event name")
     if not isinstance(event.get("plan_id"), str) or not event.get("plan_id"):
         raise PipelineError("journal event needs a plan_id")
+    payload: dict[str, object] = dict(event)
+    if backend_fingerprint is not None:
+        payload["backend_fingerprint"] = backend_fingerprint
     path = Path(journal_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(event, sort_keys=True, ensure_ascii=True)
+    _repair_unterminated_journal_tail(path)
+    line = json.dumps(payload, sort_keys=True, ensure_ascii=True)
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(line + "\n")
         handle.flush()
@@ -732,6 +803,7 @@ def apply_plan(
     _check_sources_unchanged(plan, backend)
     plan_id = plan["plan_id"]
     assert isinstance(plan_id, str)
+    fingerprint = backend_fingerprint(backend)
     completed: list[dict[str, object]] = []
     for index, operation in enumerate(plan["operations"]):  # type: ignore[index]
         source = operation["source_path"]
@@ -752,15 +824,30 @@ def apply_plan(
             append_journal_event(
                 journal_path,
                 {**base_event, "event": "refused", "reason": "target_exists"},
+                backend_fingerprint=fingerprint,
             )
             raise ApplyError(f"refusing to overwrite existing target: {target!r}")
-        append_journal_event(journal_path, {**base_event, "event": "started"})
+        append_journal_event(
+            journal_path,
+            {**base_event, "event": "started"},
+            backend_fingerprint=fingerprint,
+        )
         try:
             backend.copy_to_new(source, target)
         except Exception as exc:
+            if _is_exclusive_create_refusal(exc):
+                append_journal_event(
+                    journal_path,
+                    {**base_event, "event": "refused", "reason": "target_exists"},
+                    backend_fingerprint=fingerprint,
+                )
+                raise ApplyError(
+                    f"refusing to overwrite existing target: {target!r}"
+                ) from exc
             append_journal_event(
                 journal_path,
                 {**base_event, "event": "failed", "error": str(exc)},
+                backend_fingerprint=fingerprint,
             )
             raise ApplyError(f"copy failed for {source!r}: {exc}") from exc
         try:
@@ -770,6 +857,7 @@ def apply_plan(
             append_journal_event(
                 journal_path,
                 {**base_event, "event": "failed", "error": str(exc)},
+                backend_fingerprint=fingerprint,
             )
             raise ApplyError(
                 f"cannot check copied output {target!r}: {exc}"
@@ -786,11 +874,16 @@ def apply_plan(
                     "event": "failed",
                     "error": "copied output does not match the plan",
                 },
+                backend_fingerprint=fingerprint,
             )
             raise ApplyError(
                 f"copied output does not match the plan: {target!r}"
             )
-        append_journal_event(journal_path, {**base_event, "event": "finished"})
+        append_journal_event(
+            journal_path,
+            {**base_event, "event": "finished"},
+            backend_fingerprint=fingerprint,
+        )
         completed.append(dict(operation))
     return completed
 
@@ -879,26 +972,62 @@ def verify_plan(
 def _rollback_targets(
     plan: Mapping[str, object], events: list[dict[str, object]]
 ) -> list[str]:
-    """Return plan targets named by started, finished, or failed events."""
+    """Return plan targets that still have an owned output.
+
+    Copy events add a target. ``refused`` retires it because another writer
+    owns it. ``rollback_removed`` and ``rollback_skipped_missing`` retire it
+    too, so later rollback runs do not re-target historical outputs.
+    """
     plan_id = plan["plan_id"]
     planned_targets = {
         operation["target_path"]
         for operation in plan["operations"]  # type: ignore[union-attr]
     }
     targets: list[str] = []
+    owned: set[str] = set()
     for event in events:
         if event.get("plan_id") != plan_id:
             continue
-        if event.get("event") not in ROLLBACK_EVENTS:
+        event_name = event.get("event")
+        if (
+            event_name not in ROLLBACK_EVENTS
+            and event_name not in ROLLBACK_RETIRE_EVENTS
+        ):
             continue
         target = event.get("target_path")
         if not isinstance(target, str) or target not in planned_targets:
             raise RollbackError(
                 f"journal lists a target that is not in this plan: {target!r}"
             )
-        if target not in targets:
+        if event_name in ROLLBACK_RETIRE_EVENTS:
+            if target in owned:
+                owned.remove(target)
+                targets.remove(target)
+        elif target not in owned:
+            owned.add(target)
             targets.append(target)
     return targets
+
+
+def _check_backend_match(
+    plan_id: str,
+    events: list[dict[str, object]],
+    backend: StorageBackend,
+) -> str:
+    """Check the supplied backend root against journal fingerprints."""
+    current = backend_fingerprint(backend)
+    for event in events:
+        if event.get("plan_id") != plan_id:
+            continue
+        recorded = event.get("backend_fingerprint")
+        if recorded is None:
+            continue
+        if not isinstance(recorded, str) or recorded != current:
+            raise RollbackError(
+                "rollback refused: backend fingerprint does not match "
+                f"the journal for plan {plan_id}"
+            )
+    return current
 
 
 def preview_apply(
@@ -955,7 +1084,11 @@ def preview_rollback(
 ) -> dict[str, object]:
     """List outputs that rollback would remove, without deleting anything."""
     plan = load_plan(plan_path)
-    targets = _rollback_targets(plan, read_journal(journal_path))
+    plan_id = plan["plan_id"]
+    assert isinstance(plan_id, str)
+    events = read_journal(journal_path)
+    _check_backend_match(plan_id, events, backend)
+    targets = _rollback_targets(plan, events)
     items: list[dict[str, object]] = []
     for target in targets:
         try:
@@ -982,7 +1115,8 @@ def rollback_plan(
     """Remove only outputs that this plan's journal lists as started, finished, or failed.
 
     Original files are never touched: refused events are ignored, and every
-    target must be a plan target inside ``_code-sorter/<job_id>/``. Every
+    target must be a plan target inside ``_code-sorter/<job_id>/``. The
+    supplied backend must match the root fingerprint in the journal. Every
     removal is journaled with fsync, and ``rollback.json`` is written. A
     delete failure stops rollback and raises ``RollbackError``.
     """
@@ -990,6 +1124,7 @@ def rollback_plan(
     plan_id = plan["plan_id"]
     assert isinstance(plan_id, str)
     events = read_journal(journal_path)
+    fingerprint = _check_backend_match(plan_id, events, backend)
     created = _rollback_targets(plan, events)
 
     removed: list[str] = []
@@ -1008,6 +1143,7 @@ def rollback_plan(
                     "target_path": target,
                     "error": str(exc),
                 },
+                backend_fingerprint=fingerprint,
             )
             break
         if existing_output is None:
@@ -1019,6 +1155,7 @@ def rollback_plan(
                     "plan_id": plan_id,
                     "target_path": target,
                 },
+                backend_fingerprint=fingerprint,
             )
             continue
         try:
@@ -1033,6 +1170,7 @@ def rollback_plan(
                     "target_path": target,
                     "error": str(exc),
                 },
+                backend_fingerprint=fingerprint,
             )
             break
         try:
@@ -1047,6 +1185,7 @@ def rollback_plan(
                     "target_path": target,
                     "error": str(exc),
                 },
+                backend_fingerprint=fingerprint,
             )
             break
         if still_there is not None:
@@ -1060,6 +1199,7 @@ def rollback_plan(
                     "target_path": target,
                     "error": error,
                 },
+                backend_fingerprint=fingerprint,
             )
             break
         removed.append(target)
@@ -1070,6 +1210,7 @@ def rollback_plan(
                 "plan_id": plan_id,
                 "target_path": target,
             },
+            backend_fingerprint=fingerprint,
         )
 
     ok = not failed

@@ -313,7 +313,16 @@ def execute_batch(
                 raise IngestError(
                     f"refusing to overwrite existing destination: {dest}"
                 )
-            os.replace(temp_path, dest)
+            try:
+                os.link(temp_path, dest)
+            except FileExistsError as exc:
+                raise IngestError(
+                    f"refusing to overwrite existing destination: {dest}"
+                ) from exc
+            except OSError as exc:
+                raise IngestError(
+                    f"cannot publish downloaded file atomically: {dest}: {exc}"
+                ) from exc
             if manifest_path is not None and digest is not None:
                 append_hopper_record(
                     manifest_path,
