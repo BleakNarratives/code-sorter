@@ -1,6 +1,6 @@
 # Safe Sorting Pipeline Contract
 
-This document defines the contract for the next phase. It is not implemented yet. It keeps the raw copy clean and makes every later action reversible.
+This document defines the contract for the next phase. The backend-neutral core of stages 4-8 is implemented in `sorter/pipeline.py` with tests. No concrete storage backend or CLI job command is wired yet. The contract keeps the raw copy clean and makes every later action reversible.
 
 ## Core rules
 
@@ -117,9 +117,21 @@ data/
 - Failed verification: stop completion and keep the plan open.
 - Missing or damaged manifest: fail loudly. Do not guess.
 
+## Implementation map
+
+The core is backend-neutral. A backend is any object with `list`, `stat`, `hash`, `copy_to_new`, and `delete_output` methods; paths are relative to the job remote root.
+
+| Stage | Functions in `sorter.pipeline` |
+| :--- | :--- |
+| Plan | `build_plan`, `compute_plan_id`, `write_plan`, `load_plan`, `validate_plan` |
+| Approve | `make_approval`, `approve_plan`, `load_approval`, `check_approval` |
+| Apply | `apply_plan` (refuses a changed plan, approval, source, or existing target; fsynced journal) |
+| Verify | `verify_plan` (writes `verify.json`; `complete` is true only when every check passes) |
+| Rollback | `rollback_plan` (removes only finished outputs for that plan ID; writes `rollback.json`) |
+
 ## Test gates for the next phase
 
-1. Unit tests for plan hashing, approval matching, refusal on mismatch, and rollback.
-2. Fake rclone tests for success, partial failure, retry, and changed remote files.
-3. Windows tests for path rules, collisions, long paths, and a test folder.
-4. A real small Drive folder test with read-only plan, additive copy, verify, and rollback.
+1. Unit tests for plan hashing, approval matching, refusal on mismatch, and rollback. Done in `tests/test_pipeline.py` with an in-memory fake backend (success, partial failure, retry refusal, changed remote files, rollback limits).
+2. Fake rclone tests for success, partial failure, retry, and changed remote files. Open until the backend adapter is built.
+3. Windows tests for path rules, collisions, long paths, and a test folder. Open.
+4. A real small Drive folder test with read-only plan, additive copy, verify, and rollback. Open.

@@ -10,9 +10,10 @@ Requires Python 3.10+ and uses the standard library only.
 - **Phase 2 is implemented:** normalized duplicate and near-duplicate search over indexed units (`sorter.similar`).
 - **Phase 3 is implemented:** dependency closure and dry-run module extraction (`sorter.modules`).
 - **Offline safety phase is implemented:** preflight checks (`sorter.doctor`), portable path checks (`sorter.safe_paths`), hash-verified batch downloads (`sorter.ingestor`, `sorter.hopper`), and local source catalog/attribution (`sorter.catalog`).
+- **Pipeline core is implemented:** immutable plan hash, approval gate, additive copy, independent verify, and journaled rollback in `sorter.pipeline` (backend-neutral; no storage backend is wired yet).
 - **Unified CLI is implemented:** `python3 -m sorter` covers index, search, dupes, outline, modules, gate routing, doctor, ingest, and catalog (`sorter.cli`).
 - Gate routing, ledger tracking, and the guarded rclone ingestor are in place.
-- **Not implemented yet:** remote Drive writes, approve/apply commands, and remote rollback. The contract for that phase is in `docs/PIPELINE.md`.
+- **Not implemented yet:** the concrete storage backend (`sorter/drive.py`), CLI job commands, and a real Drive write test. The contract for that phase is in `docs/PIPELINE.md`.
 
 ## Quick Start
 
@@ -52,7 +53,8 @@ PYTHONPATH=. python3 -m unittest discover -s tests -q
 - **Safe Paths (`sorter.safe_paths`):** Rejects absolute paths, traversal, backslashes, control characters, Windows-invalid characters, Windows reserved names, trailing spaces or dots, long components, and relative paths over 240 UTF-16 code units. Detects case-only, Unicode-normalization, and file-vs-folder conflicts. Blocks symlink escape from the hopper.
 - **Guarded Ingest (`sorter.ingestor`, `sorter.hopper`):** Plans batches of 25 new files by default, rejects unsafe or conflicting paths, downloads to a temporary file, checks size, renames atomically without overwrite, and appends SHA-256 records to a JSONL manifest with fsync. UTF-8 is used explicitly for rclone output.
 - **Source Catalog (`sorter.catalog`):** Scans a local hopper for repository markers, `.git` origins, README clone URLs, manifests, and license files. Writes `catalog.json` and `ATTRIBUTION.md` under `--out`. This is a heuristic inventory, not legal advice.
-- **Not implemented yet:** Remote writes, overwrite, move, delete, plan approval, apply, independent verify, and remote rollback. `ingest pull` only copies new files from a remote into a local hopper.
+- **Pipeline Core (`sorter.pipeline`):** Builds an immutable `plan.json` whose `plan_id` is the SHA-256 of the canonical plan body, and refuses to overwrite an existing plan. `approve_plan` requires the exact plan ID and a disk-space check. `apply_plan` refuses a changed plan, a missing or mismatched approval, a changed source, or an existing target, then copies additively into `_code-sorter/<job_id>/` and journals every step with fsync. `verify_plan` re-reads the plan, journal, and outputs independently and writes `verify.json`; the plan is complete only when every check passes. `rollback_plan` removes only finished outputs from the selected plan's journal, never originals, and writes `rollback.json`. The storage backend is an interface (`StorageBackend`); tests use an in-memory fake backend.
+- **Not implemented yet:** the concrete Drive backend (`sorter/drive.py`), CLI job commands, overwrite, move, delete of originals, and a real Drive write test. `ingest pull` only copies new files from a remote into a local hopper.
 
 ## Unified CLI
 
@@ -212,7 +214,7 @@ PYTHONPATH=. python3 -m sorter catalog build --root data/hopper --out data/catal
 - Exclusion patterns match at any depth. For example, `repo/.git/config` and `repo/packages/app/node_modules/pkg/index.js` are skipped, not only top-level folders.
 - Loop guard: `_code-sorter/**` is in the default exclusion patterns and matches at any depth. `reject_write_area` refuses source paths inside the `_code-sorter/` write area. `list_remote` and `execute_batch` also refuse a source root or item inside that area.
 - `catalog build` detects repositories by `.git`, common project manifests, or README clone URLs. It records origins, detected license files or manifest license fields, file counts, and unassigned files. It rejects a non-empty `--out` directory and never changes the hopper.
-- Remote writes, remote delete, remote move, overwrite, approval, apply, and rollback are not implemented. Read `docs/PIPELINE.md` for the contract for that phase, and `docs/WINDOWS_HANDOFF.md` for the Windows 10 test steps.
+- Remote writes exist only in `sorter.pipeline` against a supplied backend and require an approved immutable plan. No concrete storage backend or CLI job commands are wired yet, and no live write has run. Read `docs/PIPELINE.md` for the contract and implementation map, and `docs/WINDOWS_HANDOFF.md` for the Windows 10 test steps.
 
 ## Python API
 
@@ -221,6 +223,14 @@ from sorter.catalog import build_catalog, write_catalog
 from sorter.doctor import run_doctor
 from sorter.hopper import read_hopper_manifest, verify_local_record
 from sorter.ingestor import execute_batch, list_remote, plan_batch
+from sorter.pipeline import (
+    apply_plan,
+    approve_plan,
+    build_plan,
+    rollback_plan,
+    verify_plan,
+    write_plan,
+)
 from sorter.index import (
     build_index,
     update_index,
@@ -261,6 +271,7 @@ written = extract_module(plan, "/tmp/module-1")
 - `list_remote(remote)` returns `RemoteEntry` objects. `plan_batch(entries, hopper_dir, batch_size=25, verified=...)` returns plan items. `execute_batch(remote, plan, hopper_dir, dry_run=True, runner=..., manifest_path=...)` returns `(path, downloaded)` pairs.
 - `read_hopper_manifest(path)` returns records keyed by remote path. `verify_local_record(hopper_dir, record)` checks size and SHA-256.
 - `build_catalog(root)` returns a `SourceCatalog`. `write_catalog(catalog, out_dir, dry_run=False)` returns the written paths.
+- `build_plan(remote, hopper_dir, manifest_path, job_id)` returns a plan with an immutable `plan_id` and additive operations under `_code-sorter/<job_id>/`. `write_plan(job_dir, plan)` writes `plan.json` once. `approve_plan(job_dir, entered_plan_id, free_bytes=...)` requires the exact plan ID and disk space, then writes `approval.json`. `apply_plan(plan_path, approval_path, journal_path, backend)` runs approved additive copies. `verify_plan(plan_path, journal_path, verify_path, backend)` writes `verify.json`. `rollback_plan(plan_path, journal_path, rollback_path, backend)` removes only journaled outputs for that plan.
 
 ## Tests
 
@@ -270,7 +281,7 @@ Run the full suite from the repository root:
 PYTHONPATH=. python3 -m unittest discover -s tests -v
 ```
 
-The suite has 136 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, the unified CLI including dry-run route behavior, preflight checks, portable path and collision rules, symlink escapes, hopper manifest verification, download size checks, no-overwrite behavior, batch ingest, case-insensitive secret exclusions, write-area refusal, source catalog and attribution, and license text detection.
+The suite has 152 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, the unified CLI including dry-run route behavior, preflight checks, portable path and collision rules, symlink escapes, hopper manifest verification, download size checks, no-overwrite behavior, batch ingest, case-insensitive secret exclusions, write-area refusal, immutable plan hashing, exact-ID approval with disk-space checks, additive copy refusal rules, partial copy failure, independent verification, journal-limited rollback, source catalog and attribution, and license text detection.
 
 ## Privacy and Public Repo Safety
 
@@ -280,12 +291,12 @@ The suite has 136 tests covering gates, ledger, ingestor origins, AST unit extra
 - Legacy scripts in `staging/` use placeholder paths. They are reference files only. They are not imported by the package and are not covered by the package safety guarantees. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.
 - Device-specific paths and local project names from earlier commits were replaced with placeholders across the repository history on 2026-12-22. The clean history was then published as a new public repository on 2026-12-22. Old clones keep the old history; clone fresh from this repository for a clean copy.
 - This repository is public and contains only the clean history. Never push old local history, secrets, tokens, emails, or real device paths. Secret scanning push protection is enabled; keep it enabled.
-- The package never deletes or edits source files. `modules extract` writes only under `--out`, `catalog build` writes only under `--out`, and `route --dry-run` writes nothing. `ingest pull` copies only new files from remote into a local hopper and never overwrites; remote writes are not implemented.
+- The package never deletes or edits source files. `modules extract` writes only under `--out`, `catalog build` writes only under `--out`, and `route --dry-run` writes nothing. `ingest pull` copies only new files from remote into a local hopper and never overwrites. Additive remote copies exist only in `sorter.pipeline` against a supplied backend and require an approved immutable plan; no concrete Drive backend is wired.
 - Downloaded files are untrusted. Never run scripts or programs from the hopper. Keep hopper data unencrypted only if the disk is trusted; `.gitignore` excludes hopper data and manifests from git.
 
 ## Repository Layout
 
-- `sorter/`: maintained package code (`units.py`, `index.py`, `similar.py`, `modules.py`, `cli.py`, `gates.py`, `ledger.py`, `ingestor.py`, `hopper.py`, `safe_paths.py`, `doctor.py`, `catalog.py`).
+- `sorter/`: maintained package code (`units.py`, `index.py`, `similar.py`, `modules.py`, `cli.py`, `gates.py`, `ledger.py`, `ingestor.py`, `hopper.py`, `safe_paths.py`, `doctor.py`, `catalog.py`, `pipeline.py`).
 - `docs/`: `WINDOWS_HANDOFF.md` (Windows 10 test steps and clean-copy rules), `PIPELINE.md` (safe apply/verify/rollback contract for the next phase), and `DRIVE_WRAPPER.md` (thin Drive wrapper design and Galli boundary).
 - `manifests/`: starter slot manifests.
 - `tests/`: `unittest` suite.

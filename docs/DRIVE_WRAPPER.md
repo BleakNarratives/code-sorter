@@ -1,6 +1,6 @@
 # Thin Google Drive Wrapper Design
 
-Status: design only for the Drive wrapper. No wrapper module, Drive folder, or remote write exists yet. The ingest loop guard is implemented in `sorter.ingestor`.
+Status: design only for the Drive wrapper. No wrapper module, Drive folder, or live remote write exists yet. The ingest loop guard is implemented in `sorter.ingestor`, and the backend-neutral pipeline core (plan hash, approval, additive copy, verify, rollback) is implemented in `sorter.pipeline`.
 
 ## Goal
 
