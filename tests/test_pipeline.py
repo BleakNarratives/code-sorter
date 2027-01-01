@@ -614,6 +614,71 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn(first_target, self.backend.files)
         self.assertNotIn(second_target, self.backend.files)
 
+    def test_rollback_removes_leftover_from_failed_copy(self) -> None:
+        self._write_files()
+        plan = self._make_approved_job()
+        first_target = "_code-sorter/job-001/a.py"
+        second_target = "_code-sorter/job-001/pkg/b.py"
+        bad = b"X" * len(self.remote_files["pkg/b.py"])
+        self.assertNotEqual(bad, self.remote_files["pkg/b.py"])
+        self.backend.corrupt_copy[second_target] = bad
+        with self.assertRaises(ApplyError) as caught:
+            apply_plan(
+                self.plan_path, self.approval_path, self.journal_path, self.backend
+            )
+        self.assertIn(
+            "copied output does not match the plan", str(caught.exception)
+        )
+        self.assertIn(first_target, self.backend.files)
+        self.assertEqual(self.backend.files[second_target], bad)
+        events = read_journal(self.journal_path)
+        self.assertEqual(
+            [event["event"] for event in events],
+            ["started", "finished", "started", "failed"],
+        )
+        self.assertIn("does not match the plan", str(events[-1]["error"]))
+
+        report = verify_plan(
+            self.plan_path, self.journal_path, self.verify_path, self.backend
+        )
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["checks"]["target_sha256"])
+        self.assertEqual(report["mismatched"][0]["path"], second_target)
+
+        rollback = rollback_plan(
+            self.plan_path, self.journal_path, self.rollback_path, self.backend
+        )
+        self.assertTrue(rollback["ok"])
+        self.assertEqual(
+            sorted(rollback["removed"]), [first_target, second_target]
+        )
+        self.assertNotIn(first_target, self.backend.files)
+        self.assertNotIn(second_target, self.backend.files)
+        for source, data in self.remote_files.items():
+            self.assertEqual(self.backend.files[source], data)
+        self.assertEqual(plan["job_id"], "job-001")
+
+    def test_rollback_removes_leftover_from_started_event(self) -> None:
+        self._write_files()
+        plan = self._make_approved_job()
+        target = "_code-sorter/job-001/a.py"
+        self.backend.files[target] = b"partial copy"
+        append_journal_event(
+            self.journal_path,
+            {
+                "event": "started",
+                "plan_id": plan["plan_id"],
+                "target_path": target,
+            },
+        )
+        report = rollback_plan(
+            self.plan_path, self.journal_path, self.rollback_path, self.backend
+        )
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["removed"], [target])
+        self.assertNotIn(target, self.backend.files)
+        self.assertEqual(self.backend.files["a.py"], self.remote_files["a.py"])
+
     def test_read_journal_ignores_partial_tail_and_rejects_corruption(self) -> None:
         journal = self.base / "journal.jsonl"
         append_journal_event(

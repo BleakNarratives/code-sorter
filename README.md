@@ -10,10 +10,10 @@ Requires Python 3.10+ and uses the standard library only.
 - **Phase 2 is implemented:** normalized duplicate and near-duplicate search over indexed units (`sorter.similar`).
 - **Phase 3 is implemented:** dependency closure and dry-run module extraction (`sorter.modules`).
 - **Offline safety phase is implemented:** preflight checks (`sorter.doctor`), portable path checks (`sorter.safe_paths`), hash-verified batch downloads (`sorter.ingestor`, `sorter.hopper`), and local source catalog/attribution (`sorter.catalog`).
-- **Pipeline core is implemented:** immutable plan hash, approval gate, additive copy, independent verify, and journaled rollback in `sorter.pipeline` (backend-neutral; no storage backend is wired yet).
+- **Pipeline core and CLI job commands are implemented:** immutable plan hash, approval gate, additive copy, independent verify, and journaled rollback in `sorter.pipeline`, with `python3 -m sorter job plan|approve|apply|verify|rollback` and an offline local-folder backend (`sorter.local_backend`).
 - **Unified CLI is implemented:** `python3 -m sorter` covers index, search, dupes, outline, modules, gate routing, doctor, ingest, and catalog (`sorter.cli`).
 - Gate routing, ledger tracking, and the guarded rclone ingestor are in place.
-- **Not implemented yet:** the concrete storage backend (`sorter/drive.py`), CLI job commands, and a real Drive write test. The contract for that phase is in `docs/PIPELINE.md`.
+- **Not implemented yet:** the concrete Drive backend (`sorter/drive.py`) and a real Drive write test. The contract for that phase is in `docs/PIPELINE.md`.
 
 ## Quick Start
 
@@ -53,8 +53,8 @@ PYTHONPATH=. python3 -m unittest discover -s tests -q
 - **Safe Paths (`sorter.safe_paths`):** Rejects absolute paths, traversal, backslashes, control characters, Windows-invalid characters, Windows reserved names, trailing spaces or dots, long components, and relative paths over 240 UTF-16 code units. Detects case-only, Unicode-normalization, and file-vs-folder conflicts. Blocks symlink escape from the hopper.
 - **Guarded Ingest (`sorter.ingestor`, `sorter.hopper`):** Plans batches of 25 new files by default, rejects unsafe or conflicting paths, downloads to a temporary file, checks size, renames atomically without overwrite, and appends SHA-256 records to a JSONL manifest with fsync. UTF-8 is used explicitly for rclone output.
 - **Source Catalog (`sorter.catalog`):** Scans a local hopper for repository markers, `.git` origins, README clone URLs, manifests, and license files. Writes `catalog.json` and `ATTRIBUTION.md` under `--out`. This is a heuristic inventory, not legal advice.
-- **Pipeline Core (`sorter.pipeline`):** Builds an immutable `plan.json` whose `plan_id` is the SHA-256 of the canonical plan body, and refuses to overwrite an existing plan. `approve_plan` requires the exact plan ID and a disk-space check. `apply_plan` refuses a changed plan, a missing or mismatched approval, a changed source, or an existing target, then copies additively into `_code-sorter/<job_id>/` and journals every step with fsync. `verify_plan` re-reads the plan, journal, and outputs independently and writes `verify.json`; the plan is complete only when every check passes. `rollback_plan` removes only finished outputs from the selected plan's journal, never originals, and writes `rollback.json`. The storage backend is an interface (`StorageBackend`); tests use an in-memory fake backend.
-- **Not implemented yet:** the concrete Drive backend (`sorter/drive.py`), CLI job commands, overwrite, move, delete of originals, and a real Drive write test. `ingest pull` only copies new files from a remote into a local hopper.
+- **Pipeline Core (`sorter.pipeline`, `sorter.local_backend`):** Builds an immutable `plan.json` whose `plan_id` is the SHA-256 of the canonical plan body, and refuses to overwrite an existing plan. `approve_plan` requires the exact plan ID and a disk-space check. `apply_plan` refuses a changed plan, a missing or mismatched approval, a changed source, or an existing target, then copies additively into `_code-sorter/<job_id>/` and journals every step with fsync. `verify_plan` re-reads the plan, journal, and outputs independently and writes `verify.json`; the plan is complete only when every check passes. `rollback_plan` removes outputs named by started, finished, or failed journal events for the selected plan, ignores refused events, never touches originals, and writes `rollback.json`. The storage backend is an interface (`StorageBackend`); `LocalFolderBackend` serves one local folder for offline runs, and tests also use an in-memory fake backend. The `job` CLI commands drive the whole flow.
+- **Not implemented yet:** the concrete Drive backend (`sorter/drive.py`), overwrite, move, delete of originals, and a real Drive write test. `ingest pull` only copies new files from a remote into a local hopper.
 
 ## Unified CLI
 
@@ -82,6 +82,11 @@ python3 -m sorter doctor [--root DIR] [--require-rclone] [--min-free-mb N] [--js
 python3 -m sorter ingest plan --remote REMOTE --hopper DIR [--manifest FILE] [--batch-size N] [--json]
 python3 -m sorter ingest pull --remote REMOTE --hopper DIR [--manifest FILE] [--batch-size N] [--batches N] [--execute] [--json]
 python3 -m sorter catalog build --root DIR --out DIR [--dry-run] [--json]
+python3 -m sorter job plan --remote REMOTE --hopper DIR [--manifest FILE] --job-id ID [--job-dir DIR] [--json]
+python3 -m sorter job approve --job-dir DIR --plan-id SHA256 [--free-bytes N] [--json]
+python3 -m sorter job apply --job-dir DIR --backend local --root DIR [--execute] [--json]
+python3 -m sorter job verify --job-dir DIR --backend local --root DIR [--json]
+python3 -m sorter job rollback --job-dir DIR --backend local --root DIR [--execute] [--json]
 ```
 
 The older module entrypoints still work: `python3 -m sorter.index` and `python3 -m sorter.similar`.
@@ -214,7 +219,25 @@ PYTHONPATH=. python3 -m sorter catalog build --root data/hopper --out data/catal
 - Exclusion patterns match at any depth. For example, `repo/.git/config` and `repo/packages/app/node_modules/pkg/index.js` are skipped, not only top-level folders.
 - Loop guard: `_code-sorter/**` is in the default exclusion patterns and matches at any depth. `reject_write_area` refuses source paths inside the `_code-sorter/` write area. `list_remote` and `execute_batch` also refuse a source root or item inside that area.
 - `catalog build` detects repositories by `.git`, common project manifests, or README clone URLs. It records origins, detected license files or manifest license fields, file counts, and unassigned files. It rejects a non-empty `--out` directory and never changes the hopper.
-- Remote writes exist only in `sorter.pipeline` against a supplied backend and require an approved immutable plan. No concrete storage backend or CLI job commands are wired yet, and no live write has run. Read `docs/PIPELINE.md` for the contract and implementation map, and `docs/WINDOWS_HANDOFF.md` for the Windows 10 test steps.
+- Remote writes exist only in `sorter.pipeline` against a supplied backend and require an approved immutable plan. The `job` CLI commands can run the full flow against the local-folder backend; the Drive backend is TBD and no live Drive write has run. Read `docs/PIPELINE.md` for the contract and implementation map, and `docs/WINDOWS_HANDOFF.md` for the Windows 10 test steps.
+
+## Sorting Jobs (Offline Flow)
+
+The `job` commands run the pipeline core. The only wired backend is `local`, which maps the job remote root to a local folder for offline runs and tests. The Drive backend is still TBD.
+
+```bash
+PYTHONPATH=. python3 -m sorter job plan --remote test:src --hopper data/hopper --job-id job-001
+PYTHONPATH=. python3 -m sorter job approve --job-dir data/jobs/job-001 --plan-id <exact plan id>
+PYTHONPATH=. python3 -m sorter job apply --job-dir data/jobs/job-001 --backend local --root /path/to/local/root
+PYTHONPATH=. python3 -m sorter job apply --job-dir data/jobs/job-001 --backend local --root /path/to/local/root --execute
+PYTHONPATH=. python3 -m sorter job verify --job-dir data/jobs/job-001 --backend local --root /path/to/local/root
+PYTHONPATH=. python3 -m sorter job rollback --job-dir data/jobs/job-001 --backend local --root /path/to/local/root --execute
+```
+
+- `job plan` writes `plan.json` in `data/jobs/<job-id>` beside the hopper by default and prints the exact plan ID and the next command.
+- `job approve` accepts only the exact plan ID and records the free-space check.
+- `job apply` and `job rollback` are dry-runs unless `--execute` is given. `job apply` copies only into `_code-sorter/<job-id>/`, never overwrites, and stops on the first failure. `job rollback` removes only outputs named by started, finished, or failed journal events for that plan; refused events and originals are never touched.
+- `job verify` writes `verify.json` and exits 1 when any check fails.
 
 ## Python API
 
@@ -223,6 +246,7 @@ from sorter.catalog import build_catalog, write_catalog
 from sorter.doctor import run_doctor
 from sorter.hopper import read_hopper_manifest, verify_local_record
 from sorter.ingestor import execute_batch, list_remote, plan_batch
+from sorter.local_backend import LocalFolderBackend
 from sorter.pipeline import (
     apply_plan,
     approve_plan,
@@ -271,7 +295,7 @@ written = extract_module(plan, "/tmp/module-1")
 - `list_remote(remote)` returns `RemoteEntry` objects. `plan_batch(entries, hopper_dir, batch_size=25, verified=...)` returns plan items. `execute_batch(remote, plan, hopper_dir, dry_run=True, runner=..., manifest_path=...)` returns `(path, downloaded)` pairs.
 - `read_hopper_manifest(path)` returns records keyed by remote path. `verify_local_record(hopper_dir, record)` checks size and SHA-256.
 - `build_catalog(root)` returns a `SourceCatalog`. `write_catalog(catalog, out_dir, dry_run=False)` returns the written paths.
-- `build_plan(remote, hopper_dir, manifest_path, job_id)` returns a plan with an immutable `plan_id` and additive operations under `_code-sorter/<job_id>/`. `write_plan(job_dir, plan)` writes `plan.json` once. `approve_plan(job_dir, entered_plan_id, free_bytes=...)` requires the exact plan ID and disk space, then writes `approval.json`. `apply_plan(plan_path, approval_path, journal_path, backend)` runs approved additive copies. `verify_plan(plan_path, journal_path, verify_path, backend)` writes `verify.json`. `rollback_plan(plan_path, journal_path, rollback_path, backend)` removes only journaled outputs for that plan.
+- `build_plan(remote, hopper_dir, manifest_path, job_id)` returns a plan with an immutable `plan_id` and additive operations under `_code-sorter/<job_id>/`. `write_plan(job_dir, plan)` writes `plan.json` once. `approve_plan(job_dir, entered_plan_id, free_bytes=...)` requires the exact plan ID and disk space, then writes `approval.json`. `apply_plan(plan_path, approval_path, journal_path, backend)` runs approved additive copies. `verify_plan(plan_path, journal_path, verify_path, backend)` writes `verify.json`. `rollback_plan(plan_path, journal_path, rollback_path, backend)` removes only outputs named by started, finished, or failed journal events for that plan. `LocalFolderBackend(root)` serves the pipeline against one local folder for offline runs.
 
 ## Tests
 
@@ -281,7 +305,7 @@ Run the full suite from the repository root:
 PYTHONPATH=. python3 -m unittest discover -s tests -v
 ```
 
-The suite has 152 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, the unified CLI including dry-run route behavior, preflight checks, portable path and collision rules, symlink escapes, hopper manifest verification, download size checks, no-overwrite behavior, batch ingest, case-insensitive secret exclusions, write-area refusal, immutable plan hashing, exact-ID approval with disk-space checks, additive copy refusal rules, partial copy failure, independent verification, journal-limited rollback, source catalog and attribution, and license text detection.
+The suite has 157 tests covering gates, ledger, ingestor origins, AST unit extraction, normalization, reference extraction, alias/relative import expansion, index schema v2, refs, FTS5 queries, rebuilds, incremental update, status, search, outline, coding cookies, atomic failure behavior, the index CLI, 5-token shingles, SequenceMatcher scoring, normalized and near-duplicate grouping, read-only search, module planning/extraction, the unified CLI including dry-run route behavior, preflight checks, portable path and collision rules, symlink escapes, hopper manifest verification, download size checks, no-overwrite behavior, batch ingest, case-insensitive secret exclusions, write-area refusal, immutable plan hashing, exact-ID approval with disk-space checks, additive copy refusal rules, partial copy failure, failed-copy leftovers, independent verification, journal-limited rollback, the job CLI flow with the local backend, source catalog and attribution, and license text detection.
 
 ## Privacy and Public Repo Safety
 
@@ -296,7 +320,7 @@ The suite has 152 tests covering gates, ledger, ingestor origins, AST unit extra
 
 ## Repository Layout
 
-- `sorter/`: maintained package code (`units.py`, `index.py`, `similar.py`, `modules.py`, `cli.py`, `gates.py`, `ledger.py`, `ingestor.py`, `hopper.py`, `safe_paths.py`, `doctor.py`, `catalog.py`, `pipeline.py`).
+- `sorter/`: maintained package code (`units.py`, `index.py`, `similar.py`, `modules.py`, `cli.py`, `gates.py`, `ledger.py`, `ingestor.py`, `hopper.py`, `safe_paths.py`, `doctor.py`, `catalog.py`, `pipeline.py`, `local_backend.py`).
 - `docs/`: `WINDOWS_HANDOFF.md` (Windows 10 test steps and clean-copy rules), `PIPELINE.md` (safe apply/verify/rollback contract for the next phase), and `DRIVE_WRAPPER.md` (thin Drive wrapper design and Galli boundary).
 - `manifests/`: starter slot manifests.
 - `tests/`: `unittest` suite.

@@ -56,6 +56,7 @@ REQUIRED_VERIFICATION_CHECKS = (
     "target_sha256",
     "no_unexpected_outputs",
 )
+ROLLBACK_EVENTS = frozenset({"started", "finished", "failed"})
 
 _HEX_DIGITS = frozenset("0123456789abcdef")
 
@@ -875,37 +876,121 @@ def verify_plan(
     return report
 
 
-def rollback_plan(
-    plan_path: str | Path,
-    journal_path: str | Path,
-    rollback_path: str | Path,
-    backend: StorageBackend,
-) -> dict[str, object]:
-    """Remove only outputs that this plan's journal lists as finished.
-
-    Original files are never touched. Every removal is journaled with fsync,
-    and ``rollback.json`` is written. A delete failure stops rollback and
-    raises ``RollbackError``.
-    """
-    plan = load_plan(plan_path)
+def _rollback_targets(
+    plan: Mapping[str, object], events: list[dict[str, object]]
+) -> list[str]:
+    """Return plan targets named by started, finished, or failed events."""
     plan_id = plan["plan_id"]
-    assert isinstance(plan_id, str)
     planned_targets = {
         operation["target_path"]
         for operation in plan["operations"]  # type: ignore[union-attr]
     }
-    events = read_journal(journal_path)
-    created: list[str] = []
+    targets: list[str] = []
     for event in events:
-        if event.get("plan_id") != plan_id or event.get("event") != "finished":
+        if event.get("plan_id") != plan_id:
+            continue
+        if event.get("event") not in ROLLBACK_EVENTS:
             continue
         target = event.get("target_path")
         if not isinstance(target, str) or target not in planned_targets:
             raise RollbackError(
                 f"journal lists a target that is not in this plan: {target!r}"
             )
-        if target not in created:
-            created.append(target)
+        if target not in targets:
+            targets.append(target)
+    return targets
+
+
+def preview_apply(
+    plan_path: str | Path,
+    approval_path: str | Path,
+    backend: StorageBackend,
+) -> dict[str, object]:
+    """Check an approved plan against the backend without writing files."""
+    plan = load_plan(plan_path)
+    approval = load_approval(approval_path)
+    check_approval(plan, approval)
+    items: list[dict[str, object]] = []
+    for operation in plan["operations"]:  # type: ignore[union-attr]
+        source = operation["source_path"]
+        target = operation["target_path"]
+        status = "ready"
+        try:
+            info = backend.stat(source)
+            if info is None:
+                status = "source_missing"
+            elif (
+                info.size != operation["size"]
+                or backend.hash(source) != operation["sha256"]
+            ):
+                status = "source_changed"
+            elif backend.stat(target) is not None:
+                status = "target_exists"
+        except Exception as exc:
+            raise ApplyError(f"cannot preview {source!r}: {exc}") from exc
+        items.append(
+            {
+                "source_path": source,
+                "target_path": target,
+                "size": operation["size"],
+                "status": status,
+            }
+        )
+    ok = all(item["status"] == "ready" for item in items)
+    return {
+        "schema_version": PIPELINE_SCHEMA_VERSION,
+        "plan_id": plan["plan_id"],
+        "job_id": plan["job_id"],
+        "dry_run": True,
+        "ok": ok,
+        "total_bytes": plan_total_bytes(plan),
+        "items": items,
+    }
+
+
+def preview_rollback(
+    plan_path: str | Path,
+    journal_path: str | Path,
+    backend: StorageBackend,
+) -> dict[str, object]:
+    """List outputs that rollback would remove, without deleting anything."""
+    plan = load_plan(plan_path)
+    targets = _rollback_targets(plan, read_journal(journal_path))
+    items: list[dict[str, object]] = []
+    for target in targets:
+        try:
+            exists = backend.stat(target) is not None
+        except Exception as exc:
+            raise RollbackError(f"cannot check output {target!r}: {exc}") from exc
+        items.append({"target_path": target, "exists": exists})
+    return {
+        "schema_version": PIPELINE_SCHEMA_VERSION,
+        "plan_id": plan["plan_id"],
+        "job_id": plan["job_id"],
+        "dry_run": True,
+        "targets": items,
+        "count": len(items),
+    }
+
+
+def rollback_plan(
+    plan_path: str | Path,
+    journal_path: str | Path,
+    rollback_path: str | Path,
+    backend: StorageBackend,
+) -> dict[str, object]:
+    """Remove only outputs that this plan's journal lists as started, finished, or failed.
+
+    Original files are never touched: refused events are ignored, and every
+    target must be a plan target inside ``_code-sorter/<job_id>/``. Every
+    removal is journaled with fsync, and ``rollback.json`` is written. A
+    delete failure stops rollback and raises ``RollbackError``.
+    """
+    plan = load_plan(plan_path)
+    plan_id = plan["plan_id"]
+    assert isinstance(plan_id, str)
+    events = read_journal(journal_path)
+    created = _rollback_targets(plan, events)
 
     removed: list[str] = []
     missing: list[str] = []

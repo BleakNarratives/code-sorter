@@ -22,6 +22,7 @@ from sorter.gates import route_file
 from sorter.hopper import default_manifest_path, read_hopper_manifest
 from sorter.ingestor import (
     DEFAULT_BATCH_SIZE,
+    WRITE_AREA_DIR,
     execute_batch,
     list_remote,
     plan_batch,
@@ -41,6 +42,21 @@ from sorter.modules import (
     format_plan,
     plan_module,
 )
+from sorter.pipeline import (
+    APPROVAL_FILENAME,
+    JOURNAL_FILENAME,
+    PLAN_FILENAME,
+    ROLLBACK_FILENAME,
+    VERIFY_FILENAME,
+    apply_plan,
+    approve_plan,
+    build_plan,
+    preview_apply,
+    preview_rollback,
+    rollback_plan,
+    verify_plan,
+    write_plan,
+)
 from sorter.similar import (
     DEFAULT_MIN_SCORE,
     find_duplicates,
@@ -57,11 +73,27 @@ def _add_db(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_local_backend_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--backend",
+        choices=["local"],
+        required=True,
+        help="Storage backend for this run (local folder for offline runs)",
+    )
+    parser.add_argument(
+        "--root",
+        required=True,
+        metavar="DIR",
+        help="Root folder for the local backend",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sorter",
         description="Local Python code index, duplicate search, module planner, "
-        "gate router, guarded downloads, source catalog, and preflight. Stdlib only.",
+        "gate router, guarded downloads, source catalog, preflight, and safe "
+        "sorting jobs. Stdlib only.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -246,6 +278,68 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Scan only; write no files"
     )
     catalog_build.add_argument("--json", action="store_true", help="Print JSON")
+
+    job_parser = sub.add_parser(
+        "job", help="Plan, approve, apply, verify, or roll back a sorting job"
+    )
+    job_sub = job_parser.add_subparsers(dest="job_command", required=True)
+
+    job_plan = job_sub.add_parser(
+        "plan", help="Build an immutable plan from verified hopper records"
+    )
+    job_plan.add_argument("--remote", required=True, metavar="REMOTE")
+    job_plan.add_argument("--hopper", required=True, metavar="DIR")
+    job_plan.add_argument(
+        "--manifest",
+        default=None,
+        metavar="FILE",
+        help="Verified hopper JSONL manifest (default: beside hopper)",
+    )
+    job_plan.add_argument("--job-id", required=True, metavar="ID")
+    job_plan.add_argument(
+        "--job-dir",
+        default=None,
+        metavar="DIR",
+        help="Job folder (default: jobs/<job-id> beside the hopper)",
+    )
+    job_plan.add_argument("--json", action="store_true", help="Print JSON")
+
+    job_approve = job_sub.add_parser(
+        "approve", help="Approve one exact plan ID after a disk-space check"
+    )
+    job_approve.add_argument("--job-dir", required=True, metavar="DIR")
+    job_approve.add_argument("--plan-id", required=True, metavar="SHA256")
+    job_approve.add_argument(
+        "--free-bytes",
+        type=int,
+        default=None,
+        help="Free disk bytes to record (default: check the job folder disk)",
+    )
+    job_approve.add_argument("--json", action="store_true", help="Print JSON")
+
+    job_verify = job_sub.add_parser(
+        "verify", help="Check outputs independently and write verify.json"
+    )
+    job_verify.add_argument("--job-dir", required=True, metavar="DIR")
+    _add_local_backend_args(job_verify)
+    job_verify.add_argument("--json", action="store_true", help="Print JSON")
+
+    for job_name, job_help in (
+        ("apply", "Copy approved plan operations; dry-run unless --execute is given"),
+        (
+            "rollback",
+            "Remove outputs made by this plan; dry-run unless --execute is given",
+        ),
+    ):
+        job_write = job_sub.add_parser(job_name, help=job_help)
+        job_write.add_argument("--job-dir", required=True, metavar="DIR")
+        _add_local_backend_args(job_write)
+        job_write.add_argument(
+            "--execute",
+            action="store_true",
+            help="Write changes; without this flag the command is a dry-run",
+        )
+        job_write.add_argument("--json", action="store_true", help="Print JSON")
     return parser
 
 
@@ -750,6 +844,163 @@ def _cmd_catalog(args: argparse.Namespace) -> int:
     return 0
 
 
+def _open_local_backend(root: str):
+    from sorter.local_backend import LocalFolderBackend
+
+    try:
+        return LocalFolderBackend(root)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot open local backend root: {exc}") from exc
+
+
+def _cmd_job(args: argparse.Namespace) -> int:
+    if args.job_command == "plan":
+        hopper = Path(args.hopper)
+        manifest = (
+            Path(args.manifest) if args.manifest else default_manifest_path(hopper)
+        )
+        job_dir = (
+            Path(args.job_dir)
+            if args.job_dir
+            else hopper.parent / "jobs" / args.job_id
+        )
+        plan = build_plan(args.remote, hopper, manifest, args.job_id)
+        write_plan(job_dir, plan)
+        plan_id = str(plan["plan_id"])
+        snapshot = plan["source_snapshot"]
+        plan_path = job_dir / PLAN_FILENAME
+        if args.json:
+            _print_json(
+                {
+                    "job_dir": str(job_dir),
+                    "plan_path": str(plan_path),
+                    "plan_id": plan_id,
+                    "plan": plan,
+                }
+            )
+            return 0
+        print(f"plan {plan_id}")
+        print(f"  job      {plan['job_id']}")
+        print(f"  remote   {plan['remote']}")
+        print(f"  hopper   {plan['hopper']}")
+        print(
+            f"  files    {snapshot['file_count']} "
+            f"({snapshot['total_bytes']} bytes)"
+        )
+        print(f"  target   {WRITE_AREA_DIR}/{plan['job_id']}/...")
+        print(f"  file     {plan_path}")
+        print(
+            "next: python3 -m sorter job approve "
+            f"--job-dir {job_dir} --plan-id {plan_id}"
+        )
+        return 0
+
+    job_dir = Path(args.job_dir)
+    if args.job_command == "approve":
+        approval = approve_plan(job_dir, args.plan_id, free_bytes=args.free_bytes)
+        if args.json:
+            _print_json({"job_dir": str(job_dir), "approval": approval})
+            return 0
+        print(f"approved {approval['plan_id']}")
+        print(f"  job      {approval['job_id']}")
+        print(f"  files    {approval['file_count']}")
+        print(f"  bytes    {approval['total_bytes']}")
+        print(f"  free     {approval['disk_free_bytes']}")
+        print(f"  file     {job_dir / APPROVAL_FILENAME}")
+        return 0
+
+    backend = _open_local_backend(args.root)
+    plan_path = job_dir / PLAN_FILENAME
+    approval_path = job_dir / APPROVAL_FILENAME
+    journal_path = job_dir / JOURNAL_FILENAME
+    verify_path = job_dir / VERIFY_FILENAME
+    rollback_path = job_dir / ROLLBACK_FILENAME
+
+    if args.job_command == "verify":
+        report = verify_plan(plan_path, journal_path, verify_path, backend)
+        if args.json:
+            _print_json(report)
+        else:
+            print(f"verify {report['plan_id']} {'PASS' if report['ok'] else 'FAIL'}")
+            checks = report["checks"]
+            for name in sorted(checks):
+                print(f"  {'PASS' if checks[name] else 'FAIL'}  {name}")
+            counts = report["counts"]
+            print(
+                f"  planned={counts['planned']} present={counts['present']} "
+                f"missing={counts['missing']} mismatched={counts['mismatched']} "
+                f"not_finished={counts['not_finished']} "
+                f"unexpected={counts['unexpected']}"
+            )
+            print(f"  file     {verify_path}")
+        return 0 if report["ok"] else 1
+
+    if args.job_command == "apply":
+        if not args.execute:
+            preview = preview_apply(plan_path, approval_path, backend)
+            if args.json:
+                _print_json(preview)
+            else:
+                print(f"apply preview {preview['plan_id']}")
+                for item in preview["items"]:
+                    print(
+                        f"  {item['status']:<14} {item['source_path']} -> "
+                        f"{item['target_path']} ({item['size']} bytes)"
+                    )
+                ready = sum(
+                    1 for item in preview["items"] if item["status"] == "ready"
+                )
+                print(
+                    f"dry-run: {ready}/{len(preview['items'])} ready; "
+                    "pass --execute to copy"
+                )
+            return 0 if preview["ok"] else 1
+        completed = apply_plan(plan_path, approval_path, journal_path, backend)
+        if args.json:
+            _print_json(
+                {"job_dir": str(job_dir), "dry_run": False, "copied": completed}
+            )
+        else:
+            print(f"apply {len(completed)} copied")
+            for item in completed:
+                print(f"  {item['target_path']}")
+            print(f"  journal  {journal_path}")
+            print(
+                "next: python3 -m sorter job verify "
+                f"--job-dir {job_dir} --backend local --root {args.root}"
+            )
+        return 0
+
+    if args.job_command == "rollback":
+        if not args.execute:
+            preview = preview_rollback(plan_path, journal_path, backend)
+            if args.json:
+                _print_json(preview)
+            else:
+                print(f"rollback preview {preview['plan_id']}")
+                for item in preview["targets"]:
+                    state = "remove" if item["exists"] else "missing"
+                    print(f"  {state:<8} {item['target_path']}")
+                print(
+                    f"dry-run: {preview['count']} target(s); "
+                    "pass --execute to delete"
+                )
+            return 0
+        report = rollback_plan(plan_path, journal_path, rollback_path, backend)
+        if args.json:
+            _print_json(report)
+        else:
+            print(f"rollback {report['plan_id']} removed={len(report['removed'])}")
+            for path in report["removed"]:
+                print(f"  removed  {path}")
+            for path in report["missing"]:
+                print(f"  missing  {path}")
+            print(f"  file     {rollback_path}")
+        return 0
+
+    raise ValueError(f"unknown job command: {args.job_command}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -773,6 +1024,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = _cmd_ingest(args)
         elif args.command == "catalog":
             result = _cmd_catalog(args)
+        elif args.command == "job":
+            result = _cmd_job(args)
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
     return result
