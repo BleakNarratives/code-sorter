@@ -426,6 +426,87 @@ class OfflineRegressionTest(unittest.TestCase):
         self.assertEqual(self.backend.files[target], other)
         self.assertNotIn(target, self.backend.delete_calls)
 
+    def test_reapply_refusal_keeps_owned_targets_for_rollback(self) -> None:
+        self._add_hopper_file("a.py", self.remote_files["a.py"])
+        self._add_hopper_file("pkg/b.py", self.remote_files["pkg/b.py"])
+        self._make_approved_job()
+        apply_plan(
+            self.plan_path,
+            self.approval_path,
+            self.journal_path,
+            self.backend,
+        )
+        target_a = "_code-sorter/job-001/a.py"
+        target_b = "_code-sorter/job-001/pkg/b.py"
+        with self.assertRaises(ApplyError) as caught:
+            apply_plan(
+                self.plan_path,
+                self.approval_path,
+                self.journal_path,
+                self.backend,
+            )
+        self.assertIn("refusing to overwrite", str(caught.exception))
+        events = read_journal(self.journal_path)
+        self.assertEqual(events[-1]["event"], "refused")
+        self.assertEqual(events[-1]["target_path"], target_a)
+        self.assertIn(target_a, self.backend.files)
+
+        report = rollback_plan(
+            self.plan_path,
+            self.journal_path,
+            self.rollback_path,
+            self.backend,
+        )
+        self.assertTrue(report["ok"])
+        self.assertEqual(sorted(report["removed"]), [target_a, target_b])
+        self.assertEqual(sorted(self.backend.delete_calls), [target_a, target_b])
+        self.assertNotIn(target_a, self.backend.files)
+        self.assertNotIn(target_b, self.backend.files)
+        for source, data in self.remote_files.items():
+            self.assertEqual(self.backend.files[source], data)
+
+    def test_apply_rejects_journal_backend_fingerprint_mismatch(self) -> None:
+        self._add_hopper_file("a.py", self.remote_files["a.py"])
+        self._add_hopper_file("pkg/b.py", self.remote_files["pkg/b.py"])
+        self._make_approved_job()
+        apply_plan(
+            self.plan_path,
+            self.approval_path,
+            self.journal_path,
+            self.backend,
+        )
+        events_before = read_journal(self.journal_path)
+        other = MemoryBackend(self.remote_files, fingerprint="fake:root-b")
+
+        with self.assertRaises(ApplyError) as caught:
+            apply_plan(
+                self.plan_path,
+                self.approval_path,
+                self.journal_path,
+                other,
+            )
+        self.assertIn("does not match", str(caught.exception))
+        self.assertEqual(other.files, self.remote_files)
+        self.assertEqual(read_journal(self.journal_path), events_before)
+        self.assertTrue(
+            all(
+                event["backend_fingerprint"] == "fake:root-a"
+                for event in events_before
+            )
+        )
+
+        report = rollback_plan(
+            self.plan_path,
+            self.journal_path,
+            self.rollback_path,
+            self.backend,
+        )
+        self.assertTrue(report["ok"])
+        self.assertEqual(
+            sorted(report["removed"]),
+            ["_code-sorter/job-001/a.py", "_code-sorter/job-001/pkg/b.py"],
+        )
+
     def test_rollback_retires_removed_and_missing_targets(self) -> None:
         self._add_hopper_file("a.py", self.remote_files["a.py"])
         self._add_hopper_file("pkg/b.py", self.remote_files["pkg/b.py"])

@@ -794,16 +794,24 @@ def apply_plan(
     """Run an approved plan as additive copies into new paths only.
 
     Refuses a changed plan, a missing or non-matching approval, a changed
-    source, or an existing target. On a backend failure, journals the failure
-    and stops. Completed outputs stay in place for inspection or rollback.
+    source, an existing target, or a journal from another backend root. On a
+    backend failure, journals the failure and stops. Completed outputs stay in
+    place for inspection or rollback.
     """
     plan = load_plan(plan_path)
     approval = load_approval(approval_path)
     check_approval(plan, approval)
-    _check_sources_unchanged(plan, backend)
     plan_id = plan["plan_id"]
     assert isinstance(plan_id, str)
-    fingerprint = backend_fingerprint(backend)
+    events = read_journal(journal_path)
+    fingerprint = _check_backend_match(
+        plan_id,
+        events,
+        backend,
+        error_type=ApplyError,
+        action="apply",
+    )
+    _check_sources_unchanged(plan, backend)
     completed: list[dict[str, object]] = []
     for index, operation in enumerate(plan["operations"]):  # type: ignore[index]
         source = operation["source_path"]
@@ -974,9 +982,11 @@ def _rollback_targets(
 ) -> list[str]:
     """Return plan targets that still have an owned output.
 
-    Copy events add a target. ``refused`` retires it because another writer
-    owns it. ``rollback_removed`` and ``rollback_skipped_missing`` retire it
-    too, so later rollback runs do not re-target historical outputs.
+    Copy events add a target. ``finished`` and ``failed`` mark it as an owned
+    output. ``refused`` retires only a started target that was never finished
+    or failed, so a refused repeated apply does not discard an earlier owned
+    output. ``rollback_removed`` and ``rollback_skipped_missing`` retire a
+    target too, so later rollback runs do not re-target historical outputs.
     """
     plan_id = plan["plan_id"]
     planned_targets = {
@@ -985,6 +995,7 @@ def _rollback_targets(
     }
     targets: list[str] = []
     owned: set[str] = set()
+    confirmed_owned: set[str] = set()
     for event in events:
         if event.get("plan_id") != plan_id:
             continue
@@ -999,13 +1010,21 @@ def _rollback_targets(
             raise RollbackError(
                 f"journal lists a target that is not in this plan: {target!r}"
             )
-        if event_name in ROLLBACK_RETIRE_EVENTS:
-            if target in owned:
+        if event_name == "refused":
+            if target not in confirmed_owned and target in owned:
                 owned.remove(target)
                 targets.remove(target)
-        elif target not in owned:
-            owned.add(target)
-            targets.append(target)
+        elif event_name in ROLLBACK_RETIRE_EVENTS:
+            owned.discard(target)
+            confirmed_owned.discard(target)
+            if target in targets:
+                targets.remove(target)
+        else:
+            if target not in owned:
+                owned.add(target)
+                targets.append(target)
+            if event_name in {"finished", "failed"}:
+                confirmed_owned.add(target)
     return targets
 
 
@@ -1013,6 +1032,9 @@ def _check_backend_match(
     plan_id: str,
     events: list[dict[str, object]],
     backend: StorageBackend,
+    *,
+    error_type: type[PipelineError] = RollbackError,
+    action: str = "rollback",
 ) -> str:
     """Check the supplied backend root against journal fingerprints."""
     current = backend_fingerprint(backend)
@@ -1023,8 +1045,8 @@ def _check_backend_match(
         if recorded is None:
             continue
         if not isinstance(recorded, str) or recorded != current:
-            raise RollbackError(
-                "rollback refused: backend fingerprint does not match "
+            raise error_type(
+                f"{action} refused: backend fingerprint does not match "
                 f"the journal for plan {plan_id}"
             )
     return current
