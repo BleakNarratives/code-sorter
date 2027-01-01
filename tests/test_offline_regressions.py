@@ -194,13 +194,25 @@ class OfflineRegressionTest(unittest.TestCase):
             Path(cmd[3]).write_bytes(data)
             return ""
 
-        real_link = os.link
+        if hasattr(os, "link"):
+            real_link = os.link
 
-        def racing_link(src, dst, *args, **kwargs):
-            Path(dst).write_bytes(other)
-            return real_link(src, dst, *args, **kwargs)
+            def racing_link(src, dst, *args, **kwargs):
+                Path(dst).write_bytes(other)
+                return real_link(src, dst, *args, **kwargs)
 
-        with mock.patch("sorter.ingestor.os.link", side_effect=racing_link):
+            patch_ctx = mock.patch("sorter.ingestor.os.link", side_effect=racing_link)
+        else:
+            real_open = os.open
+
+            def racing_open(path, flags, *args, **kwargs):
+                if (flags & os.O_EXCL) and Path(path) == self.hopper / "a.py":
+                    Path(path).write_bytes(other)
+                return real_open(path, flags, *args, **kwargs)
+
+            patch_ctx = mock.patch("sorter.ingestor.os.open", side_effect=racing_open)
+
+        with patch_ctx:
             with self.assertRaises(IngestError) as caught:
                 execute_batch(
                     "cloud:root",
