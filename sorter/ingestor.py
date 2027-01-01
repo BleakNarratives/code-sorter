@@ -314,7 +314,24 @@ def execute_batch(
                     f"refusing to overwrite existing destination: {dest}"
                 )
             try:
-                os.link(temp_path, dest)
+                if hasattr(os, "link"):
+                    os.link(temp_path, dest)
+                else:
+                    fd = os.open(
+                        dest,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600,
+                    )
+                    try:
+                        with os.fdopen(fd, "wb") as dst, open(temp_path, "rb") as src:
+                            while chunk := src.read(1024 * 1024):
+                                dst.write(chunk)
+                    except BaseException:
+                        try:
+                            dest.unlink()
+                        except OSError:
+                            pass
+                        raise
             except FileExistsError as exc:
                 raise IngestError(
                     f"refusing to overwrite existing destination: {dest}"
