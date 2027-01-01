@@ -22,4 +22,8 @@ This repository is the public clean copy of `code-sorter`. These rules apply to 
 - Keep the scope small. Use the Python standard library only.
 - Use `python3 -m sorter ...` for CLI commands.
 - `modules extract` must write only under `--out`, with `enabled: false`, and must never change source files.
+- `catalog build` must write only under `--out` and never change the hopper.
+- `ingest pull` stays dry-run unless `--execute` is given. Never weaken path checks, collision checks, size checks, no-overwrite checks, or manifest verification.
+- Do not add remote write, overwrite, move, or delete operations without an immutable plan hash, explicit approval, independent verification, and rollback per `docs/PIPELINE.md`. Never execute downloaded code.
+- Never commit hopper data, hopper manifests, or catalog output.
 - Legacy files in `staging/` use placeholder paths and are not imported by the package. `staging/loosie_sorter_FIXED.py` deletes files; read it before running it.

@@ -12,10 +12,21 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Sequence
 
+from sorter.catalog import build_catalog, write_catalog
+from sorter.doctor import doctor_failed, run_doctor, status_label
 from sorter.gates import route_file
+from sorter.hopper import default_manifest_path, read_hopper_manifest
+from sorter.ingestor import (
+    DEFAULT_BATCH_SIZE,
+    WRITE_AREA_DIR,
+    execute_batch,
+    list_remote,
+    plan_batch,
+)
 from sorter.index import (
     DEFAULT_DB_NAME,
     DEFAULT_EXCLUDED_DIRS,
@@ -30,6 +41,21 @@ from sorter.modules import (
     extract_module,
     format_plan,
     plan_module,
+)
+from sorter.pipeline import (
+    APPROVAL_FILENAME,
+    JOURNAL_FILENAME,
+    PLAN_FILENAME,
+    ROLLBACK_FILENAME,
+    VERIFY_FILENAME,
+    apply_plan,
+    approve_plan,
+    build_plan,
+    preview_apply,
+    preview_rollback,
+    rollback_plan,
+    verify_plan,
+    write_plan,
 )
 from sorter.similar import (
     DEFAULT_MIN_SCORE,
@@ -47,11 +73,27 @@ def _add_db(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_local_backend_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--backend",
+        choices=["local"],
+        required=True,
+        help="Storage backend for this run (local folder for offline runs)",
+    )
+    parser.add_argument(
+        "--root",
+        required=True,
+        metavar="DIR",
+        help="Root folder for the local backend",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sorter",
         description="Local Python code index, duplicate search, module planner, "
-        "and gate router. Stdlib only.",
+        "gate router, guarded downloads, source catalog, preflight, and safe "
+        "sorting jobs. Stdlib only.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -164,6 +206,140 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Do not write to the ledger"
     )
     route_parser.add_argument("--json", action="store_true", help="Print JSON")
+
+    doctor_parser = sub.add_parser(
+        "doctor", help="Run local preflight checks without touching remotes"
+    )
+    doctor_parser.add_argument(
+        "--root", default=".", metavar="DIR", help="Working directory to check"
+    )
+    doctor_parser.add_argument(
+        "--require-rclone",
+        action="store_true",
+        help="Fail when rclone is not on PATH",
+    )
+    doctor_parser.add_argument(
+        "--min-free-mb",
+        type=int,
+        default=50,
+        help="Minimum free disk space in MB (default: 50)",
+    )
+    doctor_parser.add_argument("--json", action="store_true", help="Print JSON")
+
+    ingest_parser = sub.add_parser(
+        "ingest", help="Plan or run guarded rclone downloads"
+    )
+    ingest_sub = ingest_parser.add_subparsers(dest="ingest_command", required=True)
+    for ingest_name in ("plan", "pull"):
+        ingest_item = ingest_sub.add_parser(
+            ingest_name,
+            help="Plan one download batch"
+            if ingest_name == "plan"
+            else "Download verified batches; dry-run unless --execute is given",
+        )
+        ingest_item.add_argument("--remote", required=True, metavar="REMOTE")
+        ingest_item.add_argument("--hopper", required=True, metavar="DIR")
+        ingest_item.add_argument(
+            "--manifest",
+            default=None,
+            metavar="FILE",
+            help="Verified hopper JSONL manifest (default: beside hopper)",
+        )
+        ingest_item.add_argument(
+            "--batch-size",
+            type=int,
+            default=DEFAULT_BATCH_SIZE,
+            help=f"New files per batch (default: {DEFAULT_BATCH_SIZE})",
+        )
+        ingest_item.add_argument("--json", action="store_true", help="Print JSON")
+        if ingest_name == "pull":
+            ingest_item.add_argument(
+                "--execute",
+                action="store_true",
+                help="Download files; without this flag the command is a dry-run",
+            )
+            ingest_item.add_argument(
+                "--batches",
+                type=int,
+                default=1,
+                help="Number of batches to process; 0 means until complete (default: 1)",
+            )
+
+    catalog_parser = sub.add_parser(
+        "catalog", help="Detect repositories and write an attribution report"
+    )
+    catalog_sub = catalog_parser.add_subparsers(dest="catalog_command", required=True)
+    catalog_build = catalog_sub.add_parser(
+        "build", help="Scan a local hopper and write catalog.json plus ATTRIBUTION.md"
+    )
+    catalog_build.add_argument("--root", required=True, metavar="DIR")
+    catalog_build.add_argument("--out", required=True, metavar="DIR")
+    catalog_build.add_argument(
+        "--dry-run", action="store_true", help="Scan only; write no files"
+    )
+    catalog_build.add_argument("--json", action="store_true", help="Print JSON")
+
+    job_parser = sub.add_parser(
+        "job", help="Plan, approve, apply, verify, or roll back a sorting job"
+    )
+    job_sub = job_parser.add_subparsers(dest="job_command", required=True)
+
+    job_plan = job_sub.add_parser(
+        "plan", help="Build an immutable plan from verified hopper records"
+    )
+    job_plan.add_argument("--remote", required=True, metavar="REMOTE")
+    job_plan.add_argument("--hopper", required=True, metavar="DIR")
+    job_plan.add_argument(
+        "--manifest",
+        default=None,
+        metavar="FILE",
+        help="Verified hopper JSONL manifest (default: beside hopper)",
+    )
+    job_plan.add_argument("--job-id", required=True, metavar="ID")
+    job_plan.add_argument(
+        "--job-dir",
+        default=None,
+        metavar="DIR",
+        help="Job folder (default: jobs/<job-id> beside the hopper)",
+    )
+    job_plan.add_argument("--json", action="store_true", help="Print JSON")
+
+    job_approve = job_sub.add_parser(
+        "approve", help="Approve one exact plan ID after a disk-space check"
+    )
+    job_approve.add_argument("--job-dir", required=True, metavar="DIR")
+    job_approve.add_argument("--plan-id", required=True, metavar="SHA256")
+    job_approve.add_argument(
+        "--free-bytes",
+        type=int,
+        default=None,
+        help="Free disk bytes to record (default: check the job folder disk)",
+    )
+    job_approve.add_argument("--json", action="store_true", help="Print JSON")
+
+    job_verify = job_sub.add_parser(
+        "verify", help="Check outputs independently and write verify.json"
+    )
+    job_verify.add_argument("--job-dir", required=True, metavar="DIR")
+    _add_local_backend_args(job_verify)
+    job_verify.add_argument("--json", action="store_true", help="Print JSON")
+
+    for job_name, job_help in (
+        ("apply", "Copy approved plan operations; dry-run unless --execute is given"),
+        (
+            "rollback",
+            "Remove outputs made by this plan; dry-run unless --execute is given",
+        ),
+    ):
+        job_write = job_sub.add_parser(job_name, help=job_help)
+        job_write.add_argument("--job-dir", required=True, metavar="DIR")
+        _add_local_backend_args(job_write)
+        job_write.add_argument(
+            "--execute",
+            action="store_true",
+            help="Write changes; without this flag the command is a dry-run",
+        )
+        job_write.add_argument("--json", action="store_true", help="Print JSON")
     return parser
 
 
@@ -492,9 +668,355 @@ def _cmd_route(args: argparse.Namespace) -> None:
         print("dry-run: ledger was not written")
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    checks = run_doctor(
+        args.root,
+        require_rclone=args.require_rclone,
+        min_free_mb=args.min_free_mb,
+    )
+    failed = doctor_failed(checks)
+    if args.json:
+        _print_json(
+            {
+                "root": str(Path(args.root).resolve()),
+                "ok": not failed,
+                "checks": [check.to_dict() for check in checks],
+            }
+        )
+    else:
+        for check in checks:
+            print(f"{status_label(check)} {check.name}: {check.detail}")
+        if failed:
+            print("doctor: required checks failed", file=sys.stderr)
+    return 1 if failed else 0
+
+
+def _plan_counts(plan) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in plan:
+        counts[item.reason] = counts.get(item.reason, 0) + 1
+    return counts
+
+
+def _validate_manifest_path(hopper: Path, manifest: Path) -> None:
+    """Refuse a manifest path that is the hopper or inside it."""
+    hopper_root = hopper.resolve()
+    manifest_path = manifest.resolve()
+    if manifest_path == hopper_root or hopper_root in manifest_path.parents:
+        raise ValueError(
+            f"manifest path must be outside the hopper directory: {manifest}"
+        )
+
+
+def _cmd_ingest(args: argparse.Namespace) -> int:
+    hopper = Path(args.hopper)
+    manifest = (
+        Path(args.manifest) if args.manifest else default_manifest_path(hopper)
+    )
+    _validate_manifest_path(hopper, manifest)
+    entries = list_remote(args.remote)
+
+    if args.ingest_command == "plan":
+        plan = plan_batch(
+            entries,
+            hopper,
+            args.batch_size,
+            verified=read_hopper_manifest(manifest),
+        )
+        counts = _plan_counts(plan)
+        if args.json:
+            _print_json(
+                {
+                    "remote": args.remote,
+                    "hopper": str(hopper),
+                    "manifest": str(manifest),
+                    "batch_size": args.batch_size,
+                    "counts": counts,
+                    "items": [
+                        {
+                            "path": item.remote_path,
+                            "size": item.size,
+                            "reason": item.reason,
+                        }
+                        for item in plan
+                    ],
+                }
+            )
+            return 0
+        print(
+            f"ingest plan remote={args.remote} total={len(entries)} "
+            f"new={counts.get('new', 0)} manifest={manifest} "
+            + " ".join(f"{key}={value}" for key, value in sorted(counts.items()))
+        )
+        for item in plan:
+            if item.reason not in {"skip_excluded", "deferred_batch_full"}:
+                print(f"  {item.reason} {item.remote_path} ({item.size} bytes)")
+        return 0
+
+    if args.batches < 0:
+        raise ValueError("--batches must be 0 or more")
+    execute = bool(args.execute)
+    batch_reports: list[dict[str, object]] = []
+    downloaded: list[str] = []
+    processed = 0
+    limit = args.batches
+    while limit == 0 or processed < limit:
+        plan = plan_batch(
+            entries,
+            hopper,
+            args.batch_size,
+            verified=read_hopper_manifest(manifest),
+        )
+        counts = _plan_counts(plan)
+        new_items = [item for item in plan if item.reason == "new"]
+        if execute:
+            results = execute_batch(
+                args.remote,
+                plan,
+                hopper,
+                dry_run=False,
+                manifest_path=manifest,
+            )
+            batch_downloaded = [path for path, ok in results if ok]
+            downloaded.extend(batch_downloaded)
+        else:
+            batch_downloaded = []
+        batch_reports.append(
+            {
+                "counts": counts,
+                "new": [item.remote_path for item in new_items],
+                "downloaded": batch_downloaded,
+            }
+        )
+        processed += 1
+        if not new_items or not execute:
+            break
+
+    dry_run = not execute
+    if args.json:
+        _print_json(
+            {
+                "remote": args.remote,
+                "hopper": str(hopper),
+                "manifest": str(manifest),
+                "batch_size": args.batch_size,
+                "dry_run": dry_run,
+                "batches_run": len(batch_reports),
+                "downloaded": downloaded,
+                "batch_reports": batch_reports,
+            }
+        )
+        return 0
+    print(
+        f"ingest pull remote={args.remote} hopper={hopper} "
+        f"manifest={manifest} batches={len(batch_reports)}"
+    )
+    for index, report in enumerate(batch_reports, start=1):
+        counts = report["counts"]
+        print(
+            f"  batch {index}: new={counts.get('new', 0)} "
+            f"rejected={counts.get('reject_unsafe_path', 0) + counts.get('reject_path_conflict', 0) + counts.get('reject_write_area', 0)} "
+            f"needs_verify={counts.get('needs_verify', 0)}"
+        )
+    if dry_run:
+        print("dry-run: no files downloaded (pass --execute to download)")
+    else:
+        print(f"downloaded={len(downloaded)} verified_manifest={manifest}")
+    return 0
+
+
+def _cmd_catalog(args: argparse.Namespace) -> int:
+    catalog = build_catalog(args.root)
+    if args.dry_run:
+        if args.json:
+            data = catalog.to_dict()
+            data["dry_run"] = True
+            _print_json(data)
+        else:
+            print(
+                f"catalog repos={len(catalog.repos)} "
+                f"unassigned={len(catalog.unassigned_files)} "
+                "dry-run: no files written"
+            )
+        return 0
+    written = write_catalog(catalog, args.out)
+    if args.json:
+        data = catalog.to_dict()
+        data["dry_run"] = False
+        data["out"] = str(args.out)
+        data["files"] = [str(path) for path in written]
+        _print_json(data)
+    else:
+        print(
+            f"catalog repos={len(catalog.repos)} "
+            f"unassigned={len(catalog.unassigned_files)} "
+            f"out={args.out} files={len(written)}"
+        )
+    return 0
+
+
+def _open_local_backend(root: str):
+    from sorter.local_backend import LocalFolderBackend
+
+    try:
+        return LocalFolderBackend(root)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot open local backend root: {exc}") from exc
+
+
+def _cmd_job(args: argparse.Namespace) -> int:
+    if args.job_command == "plan":
+        hopper = Path(args.hopper)
+        manifest = (
+            Path(args.manifest) if args.manifest else default_manifest_path(hopper)
+        )
+        _validate_manifest_path(hopper, manifest)
+        job_dir = (
+            Path(args.job_dir)
+            if args.job_dir
+            else hopper.parent / "jobs" / args.job_id
+        )
+        plan = build_plan(args.remote, hopper, manifest, args.job_id)
+        write_plan(job_dir, plan)
+        plan_id = str(plan["plan_id"])
+        snapshot = plan["source_snapshot"]
+        plan_path = job_dir / PLAN_FILENAME
+        if args.json:
+            _print_json(
+                {
+                    "job_dir": str(job_dir),
+                    "plan_path": str(plan_path),
+                    "plan_id": plan_id,
+                    "plan": plan,
+                }
+            )
+            return 0
+        print(f"plan {plan_id}")
+        print(f"  job      {plan['job_id']}")
+        print(f"  remote   {plan['remote']}")
+        print(f"  hopper   {plan['hopper']}")
+        print(
+            f"  files    {snapshot['file_count']} "
+            f"({snapshot['total_bytes']} bytes)"
+        )
+        print(f"  target   {WRITE_AREA_DIR}/{plan['job_id']}/...")
+        print(f"  file     {plan_path}")
+        print(
+            "next: python3 -m sorter job approve "
+            f"--job-dir {job_dir} --plan-id {plan_id}"
+        )
+        return 0
+
+    job_dir = Path(args.job_dir)
+    if args.job_command == "approve":
+        approval = approve_plan(job_dir, args.plan_id, free_bytes=args.free_bytes)
+        if args.json:
+            _print_json({"job_dir": str(job_dir), "approval": approval})
+            return 0
+        print(f"approved {approval['plan_id']}")
+        print(f"  job      {approval['job_id']}")
+        print(f"  files    {approval['file_count']}")
+        print(f"  bytes    {approval['total_bytes']}")
+        print(f"  free     {approval['disk_free_bytes']}")
+        print(f"  file     {job_dir / APPROVAL_FILENAME}")
+        return 0
+
+    backend = _open_local_backend(args.root)
+    plan_path = job_dir / PLAN_FILENAME
+    approval_path = job_dir / APPROVAL_FILENAME
+    journal_path = job_dir / JOURNAL_FILENAME
+    verify_path = job_dir / VERIFY_FILENAME
+    rollback_path = job_dir / ROLLBACK_FILENAME
+
+    if args.job_command == "verify":
+        report = verify_plan(plan_path, journal_path, verify_path, backend)
+        if args.json:
+            _print_json(report)
+        else:
+            print(f"verify {report['plan_id']} {'PASS' if report['ok'] else 'FAIL'}")
+            checks = report["checks"]
+            for name in sorted(checks):
+                print(f"  {'PASS' if checks[name] else 'FAIL'}  {name}")
+            counts = report["counts"]
+            print(
+                f"  planned={counts['planned']} present={counts['present']} "
+                f"missing={counts['missing']} mismatched={counts['mismatched']} "
+                f"not_finished={counts['not_finished']} "
+                f"unexpected={counts['unexpected']}"
+            )
+            print(f"  file     {verify_path}")
+        return 0 if report["ok"] else 1
+
+    if args.job_command == "apply":
+        if not args.execute:
+            preview = preview_apply(plan_path, approval_path, backend)
+            if args.json:
+                _print_json(preview)
+            else:
+                print(f"apply preview {preview['plan_id']}")
+                for item in preview["items"]:
+                    print(
+                        f"  {item['status']:<14} {item['source_path']} -> "
+                        f"{item['target_path']} ({item['size']} bytes)"
+                    )
+                ready = sum(
+                    1 for item in preview["items"] if item["status"] == "ready"
+                )
+                print(
+                    f"dry-run: {ready}/{len(preview['items'])} ready; "
+                    "pass --execute to copy"
+                )
+            return 0 if preview["ok"] else 1
+        completed = apply_plan(plan_path, approval_path, journal_path, backend)
+        if args.json:
+            _print_json(
+                {"job_dir": str(job_dir), "dry_run": False, "copied": completed}
+            )
+        else:
+            print(f"apply {len(completed)} copied")
+            for item in completed:
+                print(f"  {item['target_path']}")
+            print(f"  journal  {journal_path}")
+            print(
+                "next: python3 -m sorter job verify "
+                f"--job-dir {job_dir} --backend local --root {args.root}"
+            )
+        return 0
+
+    if args.job_command == "rollback":
+        if not args.execute:
+            preview = preview_rollback(plan_path, journal_path, backend)
+            if args.json:
+                _print_json(preview)
+            else:
+                print(f"rollback preview {preview['plan_id']}")
+                for item in preview["targets"]:
+                    state = "remove" if item["exists"] else "missing"
+                    print(f"  {state:<8} {item['target_path']}")
+                print(
+                    f"dry-run: {preview['count']} target(s); "
+                    "pass --execute to delete"
+                )
+            return 0
+        report = rollback_plan(plan_path, journal_path, rollback_path, backend)
+        if args.json:
+            _print_json(report)
+        else:
+            print(f"rollback {report['plan_id']} removed={len(report['removed'])}")
+            for path in report["removed"]:
+                print(f"  removed  {path}")
+            for path in report["missing"]:
+                print(f"  missing  {path}")
+            print(f"  file     {rollback_path}")
+        return 0
+
+    raise ValueError(f"unknown job command: {args.job_command}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    result = 0
     try:
         if args.command == "index":
             _cmd_index(args)
@@ -508,9 +1030,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             _cmd_modules(args)
         elif args.command == "route":
             _cmd_route(args)
+        elif args.command == "doctor":
+            result = _cmd_doctor(args)
+        elif args.command == "ingest":
+            result = _cmd_ingest(args)
+        elif args.command == "catalog":
+            result = _cmd_catalog(args)
+        elif args.command == "job":
+            result = _cmd_job(args)
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
-    return 0
+    return result
 
 
 if __name__ == "__main__":

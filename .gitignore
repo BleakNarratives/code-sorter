@@ -14,3 +14,9 @@ sorter_ledger.db-*
 sorter_events.jsonl
 sorter_staging_*.zip
 staging/FULL_BLEAKDEV_HARVEST.py
+
+# Local hopper and work data: never commit these.
+*.hopper.jsonl
+/hopper/
+/data/
+/out/
